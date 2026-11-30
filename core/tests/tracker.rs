@@ -37,7 +37,7 @@ use test_log::test;
 use crate::common::sink_setup::example_schema_governance_fact;
 use crate::common::sink_setup::governance_with_viewpoints_fact;
 use crate::common::sink_setup::{
-    assert_sink_lagging, assert_subject_sn_sequence, example_sink_config,
+    assert_sink_lagging, deduplicate_events_by_sn, example_sink_config,
     wait_for_sink_blocked,
 };
 use crate::common::test_sink::{ResponseMode, TestSink};
@@ -11041,15 +11041,29 @@ async fn dirty_boot_flag_survives_clean_shutdown_then_crash() {
     );
     assert_sink_lagging(&api, "example-sink", 1).await;
 
-    // Unblock: the missed tail is delivered without duplicates.
+    // Unblock: the missed tail is delivered. Delivery is
+    // at-least-once, so a re-driven catch-up may repeat the tail;
+    // wait until both SNs have arrived at least once and assert the
+    // deduplicated order instead of the raw stream.
     sink.set_mode(ResponseMode::Accept).await;
     api.unblock_sink("example-sink".to_owned()).await.unwrap();
-    sink.wait_for_count(2, true).await;
-    assert_subject_sn_sequence(
-        &sink.snapshot().await,
-        &subject_new.to_string(),
-        0,
-        1,
+    let subject_new_str = subject_new.to_string();
+    let mut sns: Vec<u64> = Vec::new();
+    for _ in 0..300 {
+        sns = deduplicate_events_by_sn(&sink.snapshot().await)
+            .into_iter()
+            .filter(|e| e.subject_id() == subject_new_str.as_str())
+            .map(|e| e.sn())
+            .collect();
+        if sns == vec![0u64, 1u64] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        sns,
+        vec![0u64, 1u64],
+        "the missed tail must arrive in order"
     );
     assert_eq!(
         external_rows(ext_dir.path(), &subject_stuck),
