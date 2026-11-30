@@ -1040,9 +1040,13 @@ impl WitnessesRegister {
                 if actual_lo.is_some() {
                     // LastSn only when the creator-Witnesses side is open
                     // too: an open schema role alone must not extend a
-                    // closed witnesses membership up to the tip.
+                    // closed witnesses membership up to the tip. Two open
+                    // sides always overlap at the tip.
                     match witnesses_window {
                         None => {
+                            return ActualSearch::End(SnLimit::LastSn);
+                        }
+                        Some((_, hi)) if hi == u64::MAX => {
                             return ActualSearch::End(SnLimit::LastSn);
                         }
                         Some((_, hi)) => {
@@ -1213,7 +1217,7 @@ impl WitnessesRegister {
         if let Some((interval, actual_lo)) =
             witnesses_creator.get(&WitnessesType::Witnesses)
         {
-            if actual_lo.is_some() {
+            if let Some(open_lo) = actual_lo {
                 return self
                     .search_schemas_actual(
                         node,
@@ -1221,7 +1225,7 @@ impl WitnessesRegister {
                         parse_namespace,
                         owner_gov_version,
                         better_gov_version,
-                        None,
+                        Some((*open_lo, u64::MAX)),
                     )
                     .await;
             }
@@ -2408,7 +2412,12 @@ impl PersistentActor for WitnessesRegister {
                         // event can interleave between Transfer and Confirm.
                         let from_sn = data
                             .ownership_transitions
-                            .last()
+                            .iter()
+                            .rev()
+                            .find(|stint| {
+                                stint.outcome
+                                    == OwnershipStintOutcome::Confirmed
+                            })
                             .map_or(0, |stint| stint.exit_sn.saturating_add(1));
                         data.ownership_transitions.push(OwnershipStint {
                             owner: data.actual_owner.clone(),
@@ -2521,7 +2530,12 @@ impl PersistentActor for WitnessesRegister {
                         // immediately preceding SN.
                         let from_sn = data
                             .ownership_transitions
-                            .last()
+                            .iter()
+                            .rev()
+                            .find(|stint| {
+                                stint.outcome
+                                    == OwnershipStintOutcome::Confirmed
+                            })
                             .map_or(0, |stint| stint.exit_sn.saturating_add(1));
                         data.ownership_transitions.push(OwnershipStint {
                             owner: new_owner,

@@ -20,7 +20,7 @@ use crate::model::common::{
     check_quorum_signers, get_actual_roles_register,
     node::get_subject_data,
     subject::{
-        acquire_subject, get_local_subject_sn, get_subject_path_and_data,
+        get_local_subject_sn, get_subject_path_and_data, with_subject_up,
     },
 };
 use crate::model::event::{
@@ -856,35 +856,78 @@ impl TransferVerifier {
         let lo_sn = sn.checked_sub(1);
         let found: Option<Ledger> = match subject_data {
             SubjectData::Tracker { .. } => {
-                let lease = acquire_subject(
+                // Unique requester per read so concurrent verifications
+                // never share a lease entry: the first finishing read
+                // must not stop the tracker of another one.
+                static NONCE: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let requester = format!(
+                    "verify_before_sn_check:{subject_id}:{}",
+                    NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                with_subject_up(
                     ctx,
                     subject_id,
-                    format!("verify_before_sn_check:{subject_id}"),
+                    requester,
                     None,
                     true,
-                )
-                .await?;
-                let tracker_actor =
-                    match ctx.system().get_actor::<Tracker>(&path).await {
-                        Ok(actor) => actor,
-                        Err(error) => {
-                            lease.finish(ctx).await?;
-                            return Err(error.into());
+                    async |ctx| {
+                        #[cfg(feature = "test")]
+                        {
+                            use crate::helpers::network::test_faults::SharedFaultRegistry;
+                            let mut noted = false;
+                            loop {
+                                let paused = ctx
+                                    .system()
+                                    .get_helper::<SharedFaultRegistry>(
+                                        "test_faults",
+                                    )
+                                    .and_then(|registry| {
+                                        registry.lock().ok().map(|mut faults| {
+                                            if !noted {
+                                                faults
+                                                    .note_local_hash_after_acquire_hold(
+                                                    );
+                                                noted = true;
+                                            }
+                                            faults
+                                                .local_hash_after_acquire_paused(
+                                                )
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if !paused {
+                                    break;
+                                }
+                                tokio::time::sleep(
+                                    std::time::Duration::from_millis(100),
+                                )
+                                .await;
+                            }
                         }
-                    };
-                let response = tracker_actor
-                    .ask(TrackerMessage::GetLedger { lo_sn, hi_sn: sn })
-                    .await;
-                lease.finish(ctx).await?;
-                match response? {
-                    TrackerResponse::Ledger { mut ledger, .. } => ledger.pop(),
-                    _ => {
-                        return Err(ActorError::UnexpectedResponse {
-                            path,
-                            expected: "TrackerResponse::Ledger".to_owned(),
-                        });
-                    }
-                }
+                        let tracker_actor = ctx
+                            .system()
+                            .get_actor::<Tracker>(&path)
+                            .await?;
+                        match tracker_actor
+                            .ask(TrackerMessage::GetLedger {
+                                lo_sn,
+                                hi_sn: sn,
+                            })
+                            .await?
+                        {
+                            TrackerResponse::Ledger { mut ledger, .. } => {
+                                Ok(ledger.pop())
+                            }
+                            _ => Err(ActorError::UnexpectedResponse {
+                                path: path.clone(),
+                                expected:
+                                    "TrackerResponse::Ledger".to_owned(),
+                            }),
+                        }
+                    },
+                )
+                .await?
             }
             SubjectData::Governance { .. } => {
                 let governance_actor =

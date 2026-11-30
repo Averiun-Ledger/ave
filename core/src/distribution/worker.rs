@@ -655,13 +655,13 @@ impl DistriWorker {
         }
     }
 
-    /// Whether a complete batch is a late answer of a dead supervised
-    /// round below its target: generation zero is always an
-    /// unsupervised copy, and unknown generations keep the old
-    /// behavior. A late supervised batch must not run the deferred
-    /// pass (that would clear markers and unblock serving ahead of
-    /// the supervised tip); at or above its target the normal
-    /// fallback still applies.
+    /// Whether a complete batch must skip the deferred pass: generation
+    /// zero is always an unsupervised copy, a known dead round below
+    /// its target is a late supervised answer, and any other
+    /// supervised generation without a record is fail-closed (an
+    /// evicted or untracked round cannot prove it reached its
+    /// target). At or above a known target the normal fallback
+    /// still applies.
     pub(crate) fn is_late_supervised_below_target(
         &self,
         subject_id: &DigestIdentifier,
@@ -671,13 +671,20 @@ impl DistriWorker {
         if generation == 0 {
             return false;
         }
-        self.dead_supervised_rounds
-            .get(subject_id)
-            .is_some_and(|rounds| {
-                rounds.iter().any(|(generation_, target)| {
-                    *generation_ == generation && tip_sn < *target
-                })
-            })
+        match self.dead_supervised_rounds.get(subject_id) {
+            Some(rounds) => {
+                if rounds
+                    .iter()
+                    .any(|(generation_, _)| *generation_ == generation)
+                {
+                    return rounds.iter().any(|(generation_, target)| {
+                        *generation_ == generation && tip_sn < *target
+                    });
+                }
+                true
+            }
+            None => true,
+        }
     }
 
     /// Best governance ceiling across incremental checks, same
@@ -5057,6 +5064,11 @@ pub enum DistriWorkerMessage {
         generation: u64,
         target_sn: u64,
     },
+    /// A new supervised incarnation starts for this subject: drop any
+    /// dead-round record from previous incarnations so a reused
+    /// generation number cannot collide. Late batches from the old
+    /// incarnation become unknown and stay fail-closed.
+    ClearDeadSupervisedRounds { subject_id: DigestIdentifier },
 }
 
 impl Message for DistriWorkerMessage {}
@@ -5404,6 +5416,16 @@ impl Handler<Self> for DistriWorker {
                     generation = generation,
                     target_sn = target_sn,
                     "Recorded dead supervised round"
+                );
+            }
+            DistriWorkerMessage::ClearDeadSupervisedRounds { subject_id } => {
+                self.dead_supervised_rounds.remove(&subject_id);
+                self.dead_supervised_round_order
+                    .retain(|id| id != &subject_id);
+                debug!(
+                    msg_type = "ClearDeadSupervisedRounds",
+                    subject_id = %subject_id,
+                    "Cleared dead supervised rounds for new incarnation"
                 );
             }
         };

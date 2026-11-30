@@ -9927,8 +9927,7 @@ async fn reconcile_unverifiable_proof_fails_after_three_passes() {
     let api = node.api.clone();
 
     // Three full passes find the same stale proof and fail loud with
-    // the functional error instead of converging or hanging: the
-    // error text itself proves the loop exhausted its three passes.
+    // the functional error instead of converging or hanging.
     let err = api
         .lift_subject_for_sync(subject_id.clone())
         .await
@@ -9937,6 +9936,22 @@ async fn reconcile_unverifiable_proof_fails_after_three_passes() {
     assert!(
         err.contains("three reconciliation passes"),
         "the error must prove three passes ran, got {err}"
+    );
+    // The error text alone cannot prove the pass count: it is
+    // hard-coded outside the loop, so a single-pass mutant would still
+    // be green. The accumulated replay report does: three genesis
+    // walks over three ledger events.
+    let (seen, resent) = api
+        .test_tracker_reconcile_report(subject_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        seen, 9,
+        "three passes over three ledger events must walk nine events, got {seen}"
+    );
+    assert_eq!(
+        resent, 21,
+        "three passes must resend exactly twenty-one derives, got {resent}"
     );
     // The unconsumable proof is still there: the error reports the
     // stale proof, not some other divergence.
@@ -10325,6 +10340,58 @@ async fn reconcile_eol_marks_external_subject_inactive() {
         keys = rebooted.keys.clone();
         local_db = local_dir.path().to_path_buf();
         ext_db = ext_dir.path().to_path_buf();
+        node = rebooted;
+    }
+
+    // Idempotent no-op: one more crash and dirty boot without any fresh
+    // surgery must leave the already-repaired rows untouched. This
+    // proves a second reconciliation over repaired state is a no-op,
+    // not just repeated repair of new corruption.
+    assert_eq!(
+        external_rows(ext_dir.path(), &subject_stuck),
+        vec![0],
+        "before the no-op boot both rows must already be inactive"
+    );
+    assert_eq!(
+        external_rows(ext_dir.path(), &subject_gone),
+        vec![0],
+        "before the no-op boot both rows must already be inactive"
+    );
+    {
+        node.token.cancel();
+        join_all(node.handler.iter_mut()).await;
+        drop(node);
+
+        let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let (rebooted, _) = create_node(CreateNodeConfig {
+            node_type: NodeType::Bootstrap,
+            listen_address: format!("/memory/{port}"),
+            always_accept: true,
+            keys: Some(keys),
+            local_db: Some(local_db),
+            ext_db: Some(ext_db),
+            ..Default::default()
+        })
+        .await;
+        node_running(&rebooted.api).await.unwrap();
+        let api = rebooted.api.clone();
+        api.lift_subject_for_sync(subject_stuck.clone())
+            .await
+            .unwrap();
+        api.lift_subject_for_sync(subject_gone.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            external_rows(ext_dir.path(), &subject_stuck),
+            vec![0],
+            "the no-op boot must keep exactly one inactive row"
+        );
+        assert_eq!(
+            external_rows(ext_dir.path(), &subject_gone),
+            vec![0],
+            "the no-op boot must keep exactly one inactive row"
+        );
         node = rebooted;
     }
 

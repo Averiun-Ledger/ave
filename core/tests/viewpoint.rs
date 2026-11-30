@@ -12161,6 +12161,15 @@ async fn test_witness_copy_offers_only_head_range() {
             .collect()
     }
 
+    async fn held_offer_messages(api: &ave_core::Api) -> Vec<NetworkMessage> {
+        api.test_held_outbound()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| matches!(m.message, ActorMessage::UpdateOffer { .. }))
+            .collect()
+    }
+
     let idle_sync = Some(TrackerSyncConfig {
         interval_secs: 3600,
         ..Default::default()
@@ -12249,7 +12258,9 @@ async fn test_witness_copy_offers_only_head_range() {
     // Fixed grant (agua only) with alternating facts: W reads agua
     // facts Clear and basura facts Opaque, so the whole suffix spans
     // several ranges while each head offer stays a single range.
-    for (i, viewpoint) in viewpoints.iter().cycle().take(6).enumerate() {
+    // Twelve facts give enough alternations to walk several head
+    // ranges stepwise while keeping the test within its budget.
+    for (i, viewpoint) in viewpoints.iter().cycle().take(12).enumerate() {
         let data = (i + 1) as i32;
         // No witness gov pull here: drops already block every push,
         // so the witness starts empty and fetches each batch through
@@ -12264,8 +12275,8 @@ async fn test_witness_copy_offers_only_head_range() {
         .await
         .unwrap();
     }
-    // Ledger tip the offers must head at: genesis plus six facts.
-    let tip = 6u64;
+    // Ledger tip the offers must head at: genesis plus twelve facts.
+    let tip = 12u64;
     let ledger = owner
         .test_get_tracker_ledger(subject_id.clone(), tip)
         .await
@@ -12397,7 +12408,15 @@ async fn test_witness_copy_offers_only_head_range() {
             range.from_sn <= range.to_sn && range.to_sn <= tip,
             "head range stays inside the ledger, got {range:?}"
         );
-        let wire = rmp_serde::to_vec(offer).unwrap().len();
+        // The wire cap applies to the whole network message, not the
+        // bare offer: retain the complete message and measure it.
+        let raw_offers = held_offer_messages(&owner).await;
+        assert_eq!(
+            raw_offers.len(),
+            1,
+            "each step must retain exactly one offer message, got {raw_offers:?}"
+        );
+        let wire = rmp_serde::to_vec(&raw_offers[0]).unwrap().len();
         assert!(
             wire < cap,
             "a single head range stays under the wire cap ({wire} < {cap})"
@@ -12451,6 +12470,33 @@ async fn test_witness_copy_offers_only_head_range() {
             vec![(next_sn.checked_sub(1), range.to_sn)],
             "the head offer must launch exactly one fetch for the next sn"
         );
+        // Stability: no duplicate or extra request may appear while
+        // the fetch stays held. The first snapshot alone cannot prove
+        // uniqueness: a duplicate released alongside the valid one
+        // would vanish into the next baseline.
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let stable: Vec<_> = witness
+                .test_held_outbound()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|m| match m.message {
+                    ActorMessage::DistributionLedgerReq {
+                        actual_sn,
+                        target_sn: Some(to),
+                        subject_id: req_subject,
+                        ..
+                    } if req_subject == subject_id => Some((actual_sn, to)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                stable,
+                vec![(next_sn.checked_sub(1), range.to_sn)],
+                "no duplicate request may appear while held, got {stable:?}"
+            );
+        }
         witness.test_release_held().await.unwrap();
         hold_witness_ledger_reqs(&witness).await;
         // The answer flows freely and the tip moves one head range.
@@ -12470,7 +12516,9 @@ async fn test_witness_copy_offers_only_head_range() {
         assert!(moved, "the head batch must advance the copy tip");
         // Exactly one request reached the server this step: the
         // released fetch. A duplicate emitted alongside it would be
-        // released too and processed as well.
+        // released too and processed as well. Reassert after a bounded
+        // quiescence window so a late duplicate cannot hide behind the
+        // first increment.
         let mut served = served_before;
         for _ in 0..300 {
             served = owner
@@ -12487,6 +12535,18 @@ async fn test_witness_copy_offers_only_head_range() {
             served_before + 1,
             "exactly one fetch may reach the server per step"
         );
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let stable = owner
+                .test_serve_processed_count(subject_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                stable,
+                served_before + 1,
+                "no extra fetch may reach the server while quiescent, got {stable}"
+            );
+        }
         prev_to = Some(range.to_sn);
         if *tips.last().unwrap() >= tip {
             break;
@@ -12508,6 +12568,101 @@ async fn test_witness_copy_offers_only_head_range() {
             "the tip must keep moving, got {tips:?}"
         );
     }
+    // Build the complete suffix offer (one range per remaining SN, as
+    // the alternating viewpoints produce) and measure the whole network
+    // message. The scaled shape below checks behavior at the wire cap.
+    {
+        use ave_core::governance::witnesses_register::TrackerDeliveryRange;
+        let mut full_ranges = Vec::new();
+        for sn in 1..=tip {
+            full_ranges.push(TrackerDeliveryRange {
+                from_sn: sn,
+                to_sn: sn,
+                mode:
+                    ave_core::governance::witnesses_register::TrackerDeliveryMode::Clear,
+            });
+        }
+        let full_offer = ave_core::update::UpdateWitnessOffer {
+            kind: ave_core::update::UpdateSubjectKind::Tracker,
+            sn: tip,
+            clear_sn: None,
+            ranges: full_ranges,
+        };
+        let probe = NetworkMessage::new(
+            ComunicateInfo {
+                request_id: String::new(),
+                version: 0,
+                receiver: PublicKey::from_str(witness.public_key()).unwrap(),
+                receiver_actor: "/user/node/distributor".to_owned(),
+            },
+            ActorMessage::UpdateOffer { offer: full_offer },
+        );
+        let full_wire = rmp_serde::to_vec(&probe).unwrap().len();
+        // With twelve alternating facts the untrimmed suffix carries
+        // more ranges than the head and must be larger. The scaled
+        // shape below exercises the wire cap. A mutant without the
+        // trim ships this suffix and fails the head-only assertions.
+        let head_wire = {
+            let raw = held_offer_messages(&owner).await;
+            if raw.is_empty() {
+                0
+            } else {
+                rmp_serde::to_vec(&raw[0]).unwrap().len()
+            }
+        };
+        assert!(
+            full_wire > head_wire,
+            "the untrimmed suffix must be larger than the head offer ({full_wire} > {head_wire})"
+        );
+        // Scale the suffix to the cap: repeating the observed
+        // alternating shape to one hundred thousand ranges exceeds the
+        // one-megabyte budget while a single head range stays far
+        // below it.
+        let mut many_ranges = Vec::new();
+        for sn in 1..=100_000u64 {
+            many_ranges.push(TrackerDeliveryRange {
+                from_sn: sn,
+                to_sn: sn,
+                mode:
+                    ave_core::governance::witnesses_register::TrackerDeliveryMode::Clear,
+            });
+        }
+        let many_offer = ave_core::update::UpdateWitnessOffer {
+            kind: ave_core::update::UpdateSubjectKind::Tracker,
+            sn: 100_000,
+            clear_sn: None,
+            ranges: many_ranges,
+        };
+        let many_probe = NetworkMessage::new(
+            ComunicateInfo {
+                request_id: String::new(),
+                version: 0,
+                receiver: PublicKey::from_str(witness.public_key()).unwrap(),
+                receiver_actor: "/user/node/distributor".to_owned(),
+            },
+            ActorMessage::UpdateOffer { offer: many_offer },
+        );
+        let many_wire = rmp_serde::to_vec(&many_probe).unwrap().len();
+        assert!(
+            many_wire > cap,
+            "the untrimmed suffix must exceed the wire cap ({many_wire} > {cap})"
+        );
+        assert!(
+            head_wire < cap,
+            "the head offer must stay under the wire cap ({head_wire} < {cap})"
+        );
+    }
+    // Global total: after quiescence no more requests may appear and
+    // the server count must match the stepwise total plus the drained
+    // remainder, never a duplicate-driven excess.
+    let total_served = owner
+        .test_serve_processed_count(subject_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        total_served as usize, seen,
+        "the global total must match the stepwise fetches, got {total_served} for {seen} steps"
+    );
     // Drain any remainder without holds and prove convergence.
     owner.test_clear_faults().await.unwrap();
     witness.test_clear_faults().await.unwrap();

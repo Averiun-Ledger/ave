@@ -176,18 +176,31 @@ impl Tracker {
         // while looking diverged, or miss a write racing the walk.
         // Re-verify after each pass, bounded: every pass is
         // idempotent, and a later pass sees settled registers. The
-        // returned report is the last pass.
-        let mut report = TrackerReconcileReport::default();
+        // returned report accumulates every executed pass, so a
+        // three-pass failure is observable instead of inferred from
+        // the error text.
+        let mut total = TrackerReconcileReport::default();
         let mut reconciled = false;
         for _ in 0..3 {
-            report = TrackerReconcileReport::default();
-            self.replay_once(ctx, &mut report).await?;
+            let mut pass = TrackerReconcileReport::default();
+            self.replay_once(ctx, &mut pass).await?;
+            total.versions_seen += pass.versions_seen;
+            total.writes_resent += pass.writes_resent;
             reconciled = self.ownership_landed(ctx).await?;
             if reconciled {
                 break;
             }
         }
+        let report = total;
         if !reconciled {
+            #[cfg(feature = "test")]
+            if let Some(stats) = ctx
+                .system()
+                .get_helper::<SharedReconcileStats>("reconcile_stats")
+                && let Ok(mut guard) = stats.lock()
+            {
+                guard.note(&self.subject_metadata.subject_id, &report);
+            }
             return Err(ActorError::Functional {
                 description: format!(
                     "Tracker {} ownership projections did not converge after three reconciliation passes",

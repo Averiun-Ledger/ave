@@ -1708,7 +1708,7 @@ async fn sync_stale_generation_never_closes_newer_round() {
         direction: FaultDirection::Outbound,
         message: FaultMessage::GovernanceVersionRes,
         peer: None,
-        remaining: None,
+        remaining: Some(1),
         action: FaultAction::Hold,
     })
     .await
@@ -1758,6 +1758,30 @@ async fn sync_stale_generation_never_closes_newer_round() {
         .await
         .unwrap();
     assert_eq!((round, pending), (1, 1), "round 1 opens with B pending");
+    // Pin the retained V1 answer before moving B ahead: the first
+    // held response must carry generation 1 and gov version 1.
+    let mut v1_held = false;
+    for _ in 0..100 {
+        let held = b.test_held_outbound().await.unwrap_or_default();
+        v1_held = held.iter().any(|message| {
+            message.info.version == 1
+                && matches!(
+                    message.message,
+                    ave_core::helpers::network::ActorMessage::GovernanceVersionRes {
+                        version: 1,
+                    }
+                    | ave_core::helpers::network::ActorMessage::GovernanceVersionResV2 {
+                        version: 1,
+                        ..
+                    },
+                )
+        });
+        if v1_held {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(v1_held, "V1 answer must be retained before B advances");
 
     // B moves ahead while its round-1 answer is still retained.
     emit_fact(
@@ -1776,11 +1800,20 @@ async fn sync_stale_generation_never_closes_newer_round() {
         .await
         .unwrap();
 
-    // Round 2 opens: the round-2 request is sent (and its answer
-    // retained behind the round-1 one) before anything is released.
-    // A is still behind: the fragment hold blocked the push.
+    // Round 2 opens with the round-2 request held on A so B cannot
+    // answer V2 yet: V1 stays the only retained answer while round 2
+    // opens. A is still behind: the fragment hold blocked the push.
     let state = a.get_subject_state(governance_id.clone()).await.unwrap();
     assert_eq!(state.sn, 1, "A must still sit at v1 while B is at v2");
+    a.test_install_fault(FaultRule {
+        direction: FaultDirection::Outbound,
+        message: FaultMessage::GovernanceVersionReq,
+        peer: None,
+        remaining: Some(1),
+        action: FaultAction::Hold,
+    })
+    .await
+    .unwrap();
     a.test_version_sync_tick(governance_id.clone())
         .await
         .unwrap();
@@ -1800,10 +1833,34 @@ async fn sync_stale_generation_never_closes_newer_round() {
         .unwrap();
     assert_eq!((round, pending), (2, 1), "round 2 opens with B pending");
 
-    // The retained round-1 answer arrives first: stale, ignored. The
-    // genuine round-2 answer follows and completes the round ahead,
-    // so it drives the update without certifying idle.
+    // Release only V1 while round 2 is open: stale, ignored, the
+    // round stays open and idle stays zero.
     b.test_release_held().await.unwrap();
+    for _ in 0..100 {
+        let (round, round_open, pending) = a
+            .test_version_sync_state(governance_id.clone())
+            .await
+            .unwrap();
+        if round == 2 && round_open && pending == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (round, round_open, pending) = a
+        .test_version_sync_state(governance_id.clone())
+        .await
+        .unwrap();
+    assert_eq!((round, pending), (2, 1), "V1 alone must not close round 2");
+    assert!(round_open, "round 2 stays open after stale V1");
+    assert_eq!(
+        idle_count(&a, &governance_id).await,
+        0,
+        "stale V1 alone never certifies idle"
+    );
+
+    // The genuine round-2 answer follows and completes the round ahead,
+    // so it drives the update without certifying idle.
+    a.test_release_held().await.unwrap();
     for _ in 0..100 {
         let (_, round_open, _) = a
             .test_version_sync_state(governance_id.clone())

@@ -93,6 +93,13 @@ pub enum SubjectManagerMessage {
     ListRequesters {
         subject_id: DigestIdentifier,
     },
+    /// Test-only eviction of the manager entry without stopping the
+    /// child: lets a test drive the preexisting-child resume path
+    /// (`is_new == false`) with the actor still alive.
+    #[cfg(feature = "test")]
+    TestEvictEntry {
+        subject_id: DigestIdentifier,
+    },
 }
 
 impl Message for SubjectManagerMessage {}
@@ -1126,6 +1133,13 @@ impl Handler<Self> for SubjectManager {
                     .unwrap_or_default();
                 requesters.sort();
                 Ok(SubjectManagerResponse::Requesters(requesters))
+            }
+            #[cfg(feature = "test")]
+            SubjectManagerMessage::TestEvictEntry { subject_id } => {
+                self.subjects.remove(&subject_id);
+                self.last_success.remove(&subject_id);
+                self.active_attempts.remove(&subject_id);
+                Ok(SubjectManagerResponse::Ok)
             }
         }
     }

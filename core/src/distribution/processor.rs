@@ -11,7 +11,7 @@ use crate::helpers::db::ExternalDB;
 
 use crate::model::common::subject::{
     acquire_subject, create_subject, get_local_subject_sn,
-    get_subject_path_and_data, update_ledger,
+    get_subject_path_and_data, update_ledger, with_subject_up,
 };
 use crate::model::common::{
     check_subject_creation, crash_system, record_verified_transfer,
@@ -2165,6 +2165,32 @@ impl DistriWorker {
         result
     }
 
+    #[cfg(feature = "test")]
+    fn stale_pre_ack_paused(ctx: &ActorContext<Self>) -> bool {
+        use crate::helpers::network::test_faults::SharedFaultRegistry;
+        ctx.system()
+            .get_helper::<SharedFaultRegistry>("test_faults")
+            .and_then(|registry| {
+                registry
+                    .lock()
+                    .ok()
+                    .map(|faults| faults.stale_pre_ack_paused())
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(feature = "test")]
+    fn note_stale_pre_ack_hold(ctx: &ActorContext<Self>) {
+        use crate::helpers::network::test_faults::SharedFaultRegistry;
+        if let Some(registry) = ctx
+            .system()
+            .get_helper::<SharedFaultRegistry>("test_faults")
+            && let Ok(mut faults) = registry.lock()
+        {
+            faults.note_stale_pre_ack_hold();
+        }
+    }
+
     /// Hash of the locally stored event at `sn`, if readable. Used
     /// by the stale-push branch: only a byte-identical duplicate
     /// earns an ACK, never a same-SN divergence.
@@ -2180,35 +2206,77 @@ impl DistriWorker {
         let lo_sn = sn.checked_sub(1);
         let found: Option<Ledger> = match subject_data {
             crate::node::SubjectData::Tracker { .. } => {
-                let lease = acquire_subject(
+                // Unique requester per read so concurrent push checks
+                // never share a lease entry.
+                static NONCE: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let requester = format!(
+                    "stale_push_check:{subject_id}:{}",
+                    NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                with_subject_up(
                     ctx,
                     subject_id,
-                    format!("stale_push_check:{subject_id}"),
+                    requester,
                     None,
                     true,
-                )
-                .await?;
-                let tracker_actor =
-                    match ctx.system().get_actor::<Tracker>(&path).await {
-                        Ok(actor) => actor,
-                        Err(error) => {
-                            lease.finish(ctx).await?;
-                            return Err(error.into());
+                    async |ctx| {
+                        #[cfg(feature = "test")]
+                        {
+                            use crate::helpers::network::test_faults::SharedFaultRegistry;
+                            let mut noted = false;
+                            loop {
+                                let paused = ctx
+                                    .system()
+                                    .get_helper::<SharedFaultRegistry>(
+                                        "test_faults",
+                                    )
+                                    .and_then(|registry| {
+                                        registry.lock().ok().map(|mut faults| {
+                                            if !noted {
+                                                faults
+                                                    .note_local_hash_after_acquire_hold(
+                                                    );
+                                                noted = true;
+                                            }
+                                            faults
+                                                .local_hash_after_acquire_paused(
+                                                )
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if !paused {
+                                    break;
+                                }
+                                tokio::time::sleep(
+                                    std::time::Duration::from_millis(100),
+                                )
+                                .await;
+                            }
                         }
-                    };
-                let response = tracker_actor
-                    .ask(TrackerMessage::GetLedger { lo_sn, hi_sn: sn })
-                    .await;
-                lease.finish(ctx).await?;
-                match response? {
-                    TrackerResponse::Ledger { mut ledger, .. } => ledger.pop(),
-                    _ => {
-                        return Err(ActorError::UnexpectedResponse {
-                            path,
-                            expected: "TrackerResponse::Ledger".to_owned(),
-                        });
-                    }
-                }
+                        let tracker_actor = ctx
+                            .system()
+                            .get_actor::<Tracker>(&path)
+                            .await?;
+                        match tracker_actor
+                            .ask(TrackerMessage::GetLedger {
+                                lo_sn,
+                                hi_sn: sn,
+                            })
+                            .await?
+                        {
+                            TrackerResponse::Ledger { mut ledger, .. } => {
+                                Ok(ledger.pop())
+                            }
+                            _ => Err(ActorError::UnexpectedResponse {
+                                path: path.clone(),
+                                expected:
+                                    "TrackerResponse::Ledger".to_owned(),
+                            }),
+                        }
+                    },
+                )
+                .await?
             }
             crate::node::SubjectData::Governance { .. } => {
                 let governance_actor =
@@ -2563,6 +2631,16 @@ impl DistriWorker {
                     // apply: only ack the exact bytes this node holds.
                     // A same-SN divergence that skipped as stale earns
                     // no ack, no success and no effects.
+                    #[cfg(feature = "test")]
+                    {
+                        Self::note_stale_pre_ack_hold(ctx);
+                        while Self::stale_pre_ack_paused(ctx) {
+                            tokio::time::sleep(
+                                std::time::Duration::from_millis(100),
+                            )
+                            .await;
+                        }
+                    }
                     let local_hash =
                         match self.local_event_hash(ctx, &subject_id, sn).await
                         {

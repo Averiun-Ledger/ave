@@ -13689,6 +13689,215 @@ async fn numeric_search_rejects_role_before_witnesses_opening() {
     join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
 }
 
+// An open Witnesses membership must still enforce its lower bound: a
+// schema role fully before the opening shares no version with it.
+#[test(tokio::test)]
+async fn numeric_search_open_witnesses_rejects_preopening_role() {
+    use ave_core::governance::witnesses_register::{
+        GovVersionLimit, HiSnLimit,
+    };
+
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0], vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let bob = nodes[2].api.clone();
+    let marta = nodes[3].api.clone();
+    let nora = nodes[4].api.clone();
+
+    let governance_id = create_and_authorize_governance(
+        &owner,
+        vec![&alice, &bob, &marta, &nora],
+    )
+    .await;
+
+    let json = json!({
+        "members": {
+            "add": [
+                {"name": "Alice", "key": alice.public_key()},
+                {"name": "Bob", "key": bob.public_key()},
+                {"name": "Marta", "key": marta.public_key()},
+                {"name": "Nora", "key": nora.public_key()},
+            ]
+        },
+        "schemas": {
+            "add": [
+                {
+                    "id": "Example",
+                    "contract": EXAMPLE_CONTRACT,
+                    "initial_value": {"one": 0, "two": 0, "three": 0}
+                }
+            ]
+        },
+        "roles": {
+            "governance": {"add": {"witness": ["Alice", "Bob", "Marta", "Nora"]}},
+            "schema": [
+                {
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [
+                            {"name": "Owner", "namespace": []},
+                            {"name": "Marta", "namespace": []},
+                            {"name": "Nora", "namespace": []}
+                        ],
+                        "creator": [
+                            {
+                                "name": "Alice",
+                                "namespace": [],
+                                "quantity": "infinity",
+                                "witnesses": [
+                                    {"name": "Bob", "viewpoints": []}
+                                ],
+                            }
+                        ],
+                        "issuer": [{"name": "Alice", "namespace": []}]
+                    }
+                }
+            ]
+        }
+    });
+    emit_fact(&owner, governance_id.clone(), json, true)
+        .await
+        .unwrap();
+
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    emit_fact(
+        &alice,
+        subject_id.clone(),
+        json!({"ModOne": {"data": 1}}),
+        true,
+    )
+    .await
+    .unwrap();
+    get_subject(&alice, subject_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+
+    // v2: Marta loses the schema role, Nora keeps an open one.
+    let json = json!({
+        "roles": {
+            "schema": [
+                {
+                    "schema_id": "Example",
+                    "remove": {
+                        "witness": [
+                            {"name": "Marta", "namespace": []}
+                        ]
+                    }
+                }
+            ]
+        }
+    });
+    emit_fact(&owner, governance_id.clone(), json, true)
+        .await
+        .unwrap();
+
+    // v3: Alice opens Witnesses and never closes it.
+    let json = json!({
+        "roles": {
+            "schema": [
+                {
+                    "schema_id": "Example",
+                    "change": {
+                        "creator": [
+                            {
+                                "actual_name": "Alice",
+                                "actual_namespace": [],
+                                "new_witnesses": [
+                                    {
+                                        "name": "Witnesses",
+                                        "viewpoints": ["AllViewpoints"]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    });
+    emit_fact(&owner, governance_id.clone(), json, true)
+        .await
+        .unwrap();
+    for node in [&alice, &bob, &marta, &nora] {
+        node.authorize_governance(
+            governance_id.clone(),
+            AuthWitness::One(PublicKey::from_str(owner.public_key()).unwrap()),
+        )
+        .await
+        .unwrap();
+        node.update_subject(governance_id.clone()).await.unwrap();
+    }
+    get_subject(&marta, governance_id.clone(), Some(3), true)
+        .await
+        .unwrap();
+
+    // Closed role before the opening yields no limits.
+    let marta_key = PublicKey::from_str(marta.public_key()).unwrap();
+    let (access, hi, gov) = alice
+        .test_tracker_limits(
+            &governance_id,
+            subject_id.clone(),
+            marta_key,
+            String::new(),
+            ave_common::SchemaType::Type("Example".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(access, None, "pre-opening role must yield no access");
+    assert_eq!(hi, HiSnLimit::None, "pre-opening role must yield no hi");
+    assert_eq!(
+        gov,
+        GovVersionLimit::None,
+        "pre-opening role must yield no gov"
+    );
+
+    marta
+        .authorize_governance(
+            subject_id.clone(),
+            AuthWitness::One(PublicKey::from_str(alice.public_key()).unwrap()),
+        )
+        .await
+        .unwrap();
+    marta.update_subject(subject_id.clone()).await.unwrap();
+    for _ in 0..30 {
+        assert!(
+            marta.get_subject_state(subject_id.clone()).await.is_err(),
+            "pre-opening role must register nothing"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    node_running(&marta).await.unwrap();
+
+    // Open role overlapping the open Witnesses copies.
+    nora.authorize_governance(
+        subject_id.clone(),
+        AuthWitness::One(PublicKey::from_str(alice.public_key()).unwrap()),
+    )
+    .await
+    .unwrap();
+    nora.update_subject(subject_id.clone()).await.unwrap();
+    get_subject(&nora, subject_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
 // Status, limits and cache come from the same ownership the window is
 // built on. A witness with generic rights open throughout sees SN1
 // under the first owner; after Transfer SN2, Confirm SN3 and Fact SN4
@@ -13920,9 +14129,10 @@ async fn status_and_window_share_supplied_ownership() {
     );
 
     // Stale ownership underneath, supplied chain on top: everything
-    // stays capped at the old-owner sn 3, SN4 never appears.
-    let (access, hi, gov, window_sn) = stale
-        .test_status_and_window_over_ledger(
+    // stays capped at the old-owner sn 3, SN4 never appears. This uses
+    // the production message with supplied ownership.
+    let (access, hi, gov, window_sn, ranges) = stale
+        .test_status_and_window(
             &governance_id,
             subject_id.clone(),
             full.clone(),
@@ -13941,10 +14151,18 @@ async fn status_and_window_share_supplied_ownership() {
     assert_eq!(hi, HiSnLimit::Sn(3), "hi limit must stop at sn 3");
     assert_eq!(gov, GovVersionLimit::Version(1));
     assert_eq!(window_sn, Some(3), "window must stop at sn 3");
+    assert!(
+        !ranges.is_empty() && ranges.iter().all(|range| range.to_sn <= 3),
+        "ranges must end at sn 3, got {ranges:?}"
+    );
+    assert!(
+        ranges.iter().any(|range| range.to_sn == 3),
+        "window must reach sn 3, got {ranges:?}"
+    );
 
     // Control with an up-to-date register: identical caps.
-    let (access, hi, gov, window_sn) = bob
-        .test_status_and_window_over_ledger(
+    let (access, hi, gov, window_sn, ranges) = bob
+        .test_status_and_window(
             &governance_id,
             subject_id.clone(),
             full.clone(),
@@ -13959,11 +14177,15 @@ async fn status_and_window_share_supplied_ownership() {
     assert_eq!(hi, HiSnLimit::Sn(3));
     assert_eq!(gov, GovVersionLimit::Version(1));
     assert_eq!(window_sn, Some(3));
+    assert!(
+        ranges.iter().all(|range| range.to_sn <= 3),
+        "ranges must end at sn 3, got {ranges:?}"
+    );
 
     // Control with no supplied batch: the stored genesis answers, so
-    // the ledger branch above is what moves the result.
-    let (access, hi, gov, window_sn) = stale
-        .test_status_and_window_over_ledger(
+    // the supplied branch above is what moves the result.
+    let (access, hi, gov, window_sn, _) = stale
+        .test_status_and_window(
             &governance_id,
             subject_id.clone(),
             Vec::new(),
@@ -14902,4 +15124,412 @@ async fn test_witness_copy_empty_mapping_defers_grant_access() {
         node.token.cancel();
     }
     join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+// A rejected proposal must not split the open reign nor lend its grant
+// scope: the fallback uses only Confirmed stints and new stints continue
+// from the last Confirmed exit.
+#[test(tokio::test)]
+async fn repeated_reign_reject_does_not_change_grant_scope() {
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0], vec![0], vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let bob = nodes[2].api.clone();
+    let carol = nodes[3].api.clone();
+    let nora = nodes[4].api.clone();
+    let emma = nodes[5].api.clone();
+
+    let governance_id = create_and_authorize_governance(
+        &owner,
+        vec![&alice, &bob, &carol, &nora, &emma],
+    )
+    .await;
+
+    let json = json!({
+        "members": {
+            "add": [
+                {"name": "Alice", "key": alice.public_key()},
+                {"name": "Bob", "key": bob.public_key()},
+                {"name": "Carol", "key": carol.public_key()},
+                {"name": "Nora", "key": nora.public_key()},
+                {"name": "Emma", "key": emma.public_key()},
+            ]
+        },
+        "schemas": {
+            "add": [
+                {
+                    "id": "Example",
+                    "contract": EXAMPLE_CONTRACT,
+                    "initial_value": {"one": 0, "two": 0, "three": 0},
+                    "viewpoints": ["agua"]
+                }
+            ]
+        },
+        "roles": {
+            "governance": {"add": {"witness": ["Alice", "Bob", "Carol", "Nora", "Emma"]}},
+            "schema": [
+                {
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [
+                            {"name": "Nora", "namespace": []},
+                            {"name": "Emma", "namespace": []}
+                        ],
+                        "creator": [
+                            {
+                                "name": "Alice",
+                                "namespace": [],
+                                "quantity": "infinity",
+                                "witnesses": [
+                                    {"name": "Nora", "viewpoints": ["agua"]},
+                                    {"name": "Emma", "viewpoints": []}
+                                ]
+                            },
+                            {
+                                "name": "Bob",
+                                "namespace": [],
+                                "quantity": "infinity",
+                                "witnesses": [
+                                    {"name": "Nora", "viewpoints": []},
+                                    {"name": "Emma", "viewpoints": []}
+                                ]
+                            },
+                            {
+                                "name": "Carol",
+                                "namespace": [],
+                                "quantity": "infinity",
+                                "witnesses": [
+                                    {"name": "Emma", "viewpoints": ["agua"]},
+                                    {"name": "Nora", "viewpoints": []}
+                                ]
+                            }
+                        ],
+                        "issuer": [
+                            {"name": "Alice", "namespace": []},
+                            {"name": "Bob", "namespace": []},
+                            {"name": "Carol", "namespace": []}
+                        ]
+                    }
+                }
+            ]
+        }
+    });
+    emit_fact(&owner, governance_id.clone(), json, true)
+        .await
+        .unwrap();
+
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    emit_fact_viewpoints(
+        &alice,
+        subject_id.clone(),
+        json!({"ModOne": {"data": 1}}),
+        BTreeSet::from(["agua".to_owned()]),
+        true,
+    )
+    .await
+    .unwrap();
+    get_subject(&alice, subject_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+
+    for node in [&nora, &emma] {
+        node.authorize_governance(
+            subject_id.clone(),
+            AuthWitness::One(PublicKey::from_str(alice.public_key()).unwrap()),
+        )
+        .await
+        .unwrap();
+        node.update_subject(subject_id.clone()).await.unwrap();
+    }
+    get_subject(&nora, subject_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+    get_subject(&emma, subject_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+
+    emit_transfer(
+        &alice,
+        subject_id.clone(),
+        PublicKey::from_str(bob.public_key()).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    bob.authorize_governance(
+        subject_id.clone(),
+        AuthWitness::One(PublicKey::from_str(alice.public_key()).unwrap()),
+    )
+    .await
+    .unwrap();
+    bob.update_subject(subject_id.clone()).await.unwrap();
+    emit_confirm(&bob, subject_id.clone(), None, true)
+        .await
+        .unwrap();
+    get_subject(&bob, subject_id.clone(), Some(3), true)
+        .await
+        .unwrap();
+
+    emit_transfer(
+        &bob,
+        subject_id.clone(),
+        PublicKey::from_str(alice.public_key()).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    alice.update_subject(subject_id.clone()).await.unwrap();
+    emit_confirm(&alice, subject_id.clone(), None, true)
+        .await
+        .unwrap();
+    get_subject(&alice, subject_id.clone(), Some(5), true)
+        .await
+        .unwrap();
+
+    emit_fact_viewpoints(
+        &alice,
+        subject_id.clone(),
+        json!({"ModOne": {"data": 6}}),
+        BTreeSet::from(["agua".to_owned()]),
+        true,
+    )
+    .await
+    .unwrap();
+    get_subject(&alice, subject_id.clone(), Some(6), true)
+        .await
+        .unwrap();
+
+    emit_transfer(
+        &alice,
+        subject_id.clone(),
+        PublicKey::from_str(carol.public_key()).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    carol.update_subject(subject_id.clone()).await.unwrap();
+    get_subject(&carol, subject_id.clone(), Some(7), true)
+        .await
+        .unwrap();
+    emit_reject(&carol, subject_id.clone(), true).await.unwrap();
+    get_subject(&carol, subject_id.clone(), Some(8), true)
+        .await
+        .unwrap();
+
+    emit_transfer(
+        &alice,
+        subject_id.clone(),
+        PublicKey::from_str(bob.public_key()).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    bob.update_subject(subject_id.clone()).await.unwrap();
+    emit_confirm(&bob, subject_id.clone(), None, true)
+        .await
+        .unwrap();
+    get_subject(&bob, subject_id.clone(), Some(10), true)
+        .await
+        .unwrap();
+
+    let nora_key = PublicKey::from_str(nora.public_key()).unwrap();
+    let served_nora = request_held_ledger_target(
+        &bob,
+        &nora_key,
+        &governance_id,
+        &subject_id,
+        "reject-scope-nora",
+        Some(5),
+        Some(10),
+    )
+    .await;
+    assert!(
+        served_nora.first().is_some_and(|event| event.sn == 6),
+        "continuation must start at SN6, got {:?}",
+        served_nora.first().map(|event| event.sn)
+    );
+    assert!(
+        matches!(
+            &served_nora[0].protocols,
+            ave_core::model::event::Protocols::TrackerFactFull { .. }
+        ),
+        "SN6 stays in Alice reign and must be Full for Nora, got {:?}",
+        served_nora[0].protocols
+    );
+    let emma_key = PublicKey::from_str(emma.public_key()).unwrap();
+    let served_emma = request_held_ledger_target(
+        &bob,
+        &emma_key,
+        &governance_id,
+        &subject_id,
+        "reject-scope-emma",
+        Some(5),
+        Some(10),
+    )
+    .await;
+    assert!(
+        served_emma.first().is_some_and(|event| event.sn == 6),
+        "continuation must start at SN6, got {:?}",
+        served_emma.first().map(|event| event.sn)
+    );
+    assert!(
+        matches!(
+            &served_emma[0].protocols,
+            ave_core::model::event::Protocols::TrackerFactOpaque { .. }
+        ),
+        "SN6 never belonged to Carol so it must be Opaque for Emma, got {:?}",
+        served_emma[0].protocols
+    );
+
+    nora.update_subject(subject_id.clone()).await.unwrap();
+    emma.update_subject(subject_id.clone()).await.unwrap();
+    get_subject(&nora, subject_id.clone(), Some(10), true)
+        .await
+        .unwrap();
+    get_subject(&emma, subject_id.clone(), Some(10), true)
+        .await
+        .unwrap();
+    let copied_nora = get_events(&nora, subject_id.clone(), 11, true)
+        .await
+        .unwrap();
+    assert_tracker_fact_full(
+        &copied_nora[1].event,
+        json!({"ModOne": {"data": 1}}),
+        &["agua"],
+    );
+    assert_tracker_fact_full(
+        &copied_nora[6].event,
+        json!({"ModOne": {"data": 6}}),
+        &["agua"],
+    );
+    let copied_emma = get_events(&emma, subject_id.clone(), 11, true)
+        .await
+        .unwrap();
+    assert_tracker_fact_opaque(&copied_emma[1].event, &["agua"]).unwrap();
+    assert_tracker_fact_opaque(&copied_emma[6].event, &["agua"]).unwrap();
+
+    nodes[4].token.cancel();
+    join_all(nodes[4].handler.iter_mut()).await;
+    let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut node_new_nora, _d) = create_node(CreateNodeConfig {
+        node_type: NodeType::Bootstrap,
+        listen_address: format!("/memory/{port}"),
+        peers: vec![RoutingNode {
+            peer_id: owner.peer_id().to_string(),
+            address: vec![nodes[0].listen_address.clone()],
+        }],
+        always_accept: true,
+        keys: Some(nodes[4].keys.clone()),
+        ..Default::default()
+    })
+    .await;
+    let new_nora = node_new_nora.api.clone();
+    node_running(&new_nora).await.unwrap();
+    new_nora
+        .authorize_governance(
+            governance_id.clone(),
+            AuthWitness::One(PublicKey::from_str(owner.public_key()).unwrap()),
+        )
+        .await
+        .unwrap();
+    new_nora
+        .update_subject(governance_id.clone())
+        .await
+        .unwrap();
+    get_subject(&new_nora, governance_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+    new_nora
+        .authorize_governance(
+            subject_id.clone(),
+            AuthWitness::One(PublicKey::from_str(alice.public_key()).unwrap()),
+        )
+        .await
+        .unwrap();
+    new_nora.update_subject(subject_id.clone()).await.unwrap();
+    get_subject(&new_nora, subject_id.clone(), Some(10), true)
+        .await
+        .unwrap();
+    let rebuilt = get_events(&new_nora, subject_id.clone(), 11, true)
+        .await
+        .unwrap();
+    assert_tracker_fact_full(
+        &rebuilt[6].event,
+        json!({"ModOne": {"data": 6}}),
+        &["agua"],
+    );
+    node_new_nora.token.cancel();
+    join_all(node_new_nora.handler.iter_mut()).await;
+
+    nodes[5].token.cancel();
+    join_all(nodes[5].handler.iter_mut()).await;
+    let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut node_new_emma, _d2) = create_node(CreateNodeConfig {
+        node_type: NodeType::Bootstrap,
+        listen_address: format!("/memory/{port}"),
+        peers: vec![RoutingNode {
+            peer_id: owner.peer_id().to_string(),
+            address: vec![nodes[0].listen_address.clone()],
+        }],
+        always_accept: true,
+        keys: Some(nodes[5].keys.clone()),
+        ..Default::default()
+    })
+    .await;
+    let new_emma = node_new_emma.api.clone();
+    node_running(&new_emma).await.unwrap();
+    new_emma
+        .authorize_governance(
+            governance_id.clone(),
+            AuthWitness::One(PublicKey::from_str(owner.public_key()).unwrap()),
+        )
+        .await
+        .unwrap();
+    new_emma
+        .update_subject(governance_id.clone())
+        .await
+        .unwrap();
+    get_subject(&new_emma, governance_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+    new_emma
+        .authorize_governance(
+            subject_id.clone(),
+            AuthWitness::One(PublicKey::from_str(alice.public_key()).unwrap()),
+        )
+        .await
+        .unwrap();
+    new_emma.update_subject(subject_id.clone()).await.unwrap();
+    get_subject(&new_emma, subject_id.clone(), Some(10), true)
+        .await
+        .unwrap();
+    let rebuilt_e = get_events(&new_emma, subject_id.clone(), 11, true)
+        .await
+        .unwrap();
+    assert_tracker_fact_opaque(&rebuilt_e[6].event, &["agua"]).unwrap();
+    node_new_emma.token.cancel();
+    join_all(node_new_emma.handler.iter_mut()).await;
+
+    for node in nodes.iter_mut().take(4) {
+        node.token.cancel();
+    }
+    join_all(
+        nodes
+            .iter_mut()
+            .take(4)
+            .flat_map(|node| node.handler.iter_mut()),
+    )
+    .await;
 }

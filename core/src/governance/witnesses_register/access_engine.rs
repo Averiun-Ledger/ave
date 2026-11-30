@@ -123,6 +123,8 @@ impl WitnessesRegister {
                         .iter()
                         .filter(|stint| {
                             stint.owner == *creator
+                                && stint.outcome
+                                    == OwnershipStintOutcome::Confirmed
                                 && stint.from_sn <= sn
                                 && sn <= stint.exit_sn
                         })
@@ -1214,7 +1216,12 @@ impl WitnessesRegister {
                             });
                             let from_sn = working
                                 .ownership_transitions
-                                .last()
+                                .iter()
+                                .rev()
+                                .find(|stint| {
+                                    stint.outcome
+                                        == super::OwnershipStintOutcome::Confirmed
+                                })
                                 .map_or(0, |stint| {
                                     stint.exit_sn.saturating_add(1)
                                 });
@@ -1251,7 +1258,12 @@ impl WitnessesRegister {
                             });
                             let from_sn = working
                                 .ownership_transitions
-                                .last()
+                                .iter()
+                                .rev()
+                                .find(|stint| {
+                                    stint.outcome
+                                        == super::OwnershipStintOutcome::Confirmed
+                                })
                                 .map_or(0, |stint| {
                                     stint.exit_sn.saturating_add(1)
                                 });

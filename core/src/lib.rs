@@ -3490,6 +3490,82 @@ impl Api {
         }
     }
 
+    /// Reads status and window through the production message with
+    /// supplied ownership: the transfer data is rebuilt from the given
+    /// ledger and passed as `Some`, so status, limits and window all
+    /// come from that same ownership.
+    pub async fn test_status_and_window(
+        &self,
+        governance_id: &DigestIdentifier,
+        subject_id: DigestIdentifier,
+        ledger: Vec<crate::model::event::Ledger>,
+        node: PublicKey,
+        namespace: String,
+        schema_id: ave_common::SchemaType,
+        actual_sn: Option<u64>,
+    ) -> Result<
+        (
+            Option<u64>,
+            crate::governance::witnesses_register::HiSnLimit,
+            crate::governance::witnesses_register::GovVersionLimit,
+            Option<u64>,
+            Vec<crate::governance::witnesses_register::TrackerDeliveryRange>,
+        ),
+        Error,
+    > {
+        use crate::governance::witnesses_register::{
+            WitnessesRegister, WitnessesRegisterMessage,
+            WitnessesRegisterResponse,
+        };
+        let data = if ledger.is_empty() {
+            None
+        } else {
+            Some(
+                WitnessesRegister::transfer_data_from_ledger(
+                    &subject_id,
+                    &ledger,
+                )
+                .map_err(|_| Error::MissingResource {
+                    name: "transfer_data".to_owned(),
+                    reason: "ledger rebuild failed".to_owned(),
+                })?,
+            )
+        };
+        let actor = self.test_witnesses_register(governance_id).await?;
+        match actor
+            .ask(WitnessesRegisterMessage::QueryWitnessStatusAndWindow {
+                subject_id,
+                transfer_data: data,
+                node: node.clone(),
+                sender: node,
+                namespace,
+                schema_id,
+                actual_sn,
+                owner: None,
+                owner_gov_version: None,
+            })
+            .await?
+        {
+            WitnessesRegisterResponse::WitnessStatusAndWindow {
+                status,
+                sn,
+                ranges,
+                ..
+            } => Ok((
+                status.access_sn,
+                status.hi_sn_limit,
+                status.gov_version_limit,
+                sn,
+                ranges,
+            )),
+            _ => Err(Error::UnexpectedResponse {
+                actor: "witnesses_register".to_owned(),
+                expected: "WitnessStatusAndWindow".to_owned(),
+                received: "other".to_owned(),
+            }),
+        }
+    }
+
     /// Reads back this node's stored transfer proof for a subject:
     /// the verified transfer sn with the sender it was verified
     /// from, if any. Read-only; used to pin that rejected batches
@@ -3854,6 +3930,38 @@ impl Api {
         Ok(())
     }
 
+    /// Arms a local SN read failure for the next stale completion
+    /// check on this node. The stale path must propagate the error
+    /// instead of certifying by default.
+    pub async fn test_fail_next_local_sn_read(&self) -> Result<(), Error> {
+        crate::model::common::subject::arm_fail_next_local_sn_read();
+        Ok(())
+    }
+
+    /// Arms a persistent local SN read failure for one subject. The
+    /// stale path must propagate the error instead of certifying by
+    /// default; per-subject isolation keeps parallel tests apart.
+    pub async fn test_fail_local_sn_read_for(
+        &self,
+        subject_id: DigestIdentifier,
+    ) -> Result<(), Error> {
+        crate::model::common::subject::arm_fail_local_sn_read_for(
+            &subject_id.to_string(),
+        );
+        Ok(())
+    }
+
+    /// Test-only count of surfaced stale-read errors for one subject.
+    /// Proves a failed local read is not hidden behind a default.
+    pub async fn test_stale_read_error_count(
+        &self,
+        subject_id: DigestIdentifier,
+    ) -> Result<u64, Error> {
+        Ok(crate::model::common::subject::stale_read_error_count(
+            &subject_id.to_string(),
+        ))
+    }
+
     /// Test-only: whether Node has completed registration of a
     /// subject. External projections may already contain genesis
     /// while creation is still partial, so they cannot answer this.
@@ -3903,6 +4011,62 @@ impl Api {
             return true;
         }
         false
+    }
+
+    /// Test-only: evicts the subject-manager entry without stopping
+    /// the child. Lets a test drive the preexisting-child resume path
+    /// with the actor still alive.
+    pub async fn test_evict_subject_manager_entry(
+        &self,
+        subject_id: DigestIdentifier,
+    ) -> Result<(), Error> {
+        use crate::node::subject_manager::{
+            SubjectManager, SubjectManagerMessage, SubjectManagerResponse,
+        };
+        let actor = self
+            .system
+            .get_actor::<SubjectManager>(&ActorPath::from(
+                "/user/node/subject_manager",
+            ))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "subject_manager".to_owned(),
+                reason: "Subject manager not found".to_owned(),
+            })?;
+        match actor
+            .ask(SubjectManagerMessage::TestEvictEntry { subject_id })
+            .await?
+        {
+            SubjectManagerResponse::Ok => Ok(()),
+            _ => Err(Error::UnexpectedResponse {
+                actor: "subject_manager".to_owned(),
+                expected: "Ok".to_owned(),
+                received: "other".to_owned(),
+            }),
+        }
+    }
+
+    /// Test-only: deletes the Node registration for a subject without
+    /// stopping its child. Lets a test fail the creation fast path
+    /// while the actor still answers, so the retry must resume the
+    /// preexisting child instead of confirming a partial creation.
+    pub async fn test_delete_node_subject(
+        &self,
+        subject_id: DigestIdentifier,
+    ) -> Result<(), Error> {
+        use crate::node::{NodeMessage, NodeResponse};
+        match self
+            .node
+            .ask(NodeMessage::DeleteSubject(subject_id))
+            .await?
+        {
+            NodeResponse::Ok => Ok(()),
+            _ => Err(Error::UnexpectedResponse {
+                actor: "node".to_owned(),
+                expected: "Ok".to_owned(),
+                received: "other".to_owned(),
+            }),
+        }
     }
 
     /// Test-only: the Node registration entry for a subject, if
@@ -4143,6 +4307,56 @@ impl Api {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .verify_before_sn_hold_count();
+        Ok(count)
+    }
+
+    /// Parks or releases the stale pre-ACK barrier: while paused, a
+    /// same-SN push that lost the apply race waits before re-reading
+    /// the local tip for the hash comparison.
+    pub async fn test_pause_stale_pre_ack(
+        &self,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_stale_pre_ack_paused(pause);
+        Ok(())
+    }
+
+    /// How many times the stale pre-ACK barrier was hit on this node.
+    pub async fn test_stale_pre_ack_hold_count(&self) -> Result<u64, Error> {
+        let faults = self.test_faults()?;
+        let count = faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stale_pre_ack_hold_count();
+        Ok(count)
+    }
+
+    /// Parks or releases the local-hash after-acquire barrier: while
+    /// paused, a local event hash read waits after owning its subject
+    /// lease, so two concurrent readers overlap holding leases.
+    pub async fn test_pause_local_hash_after_acquire(
+        &self,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_local_hash_after_acquire_paused(pause);
+        Ok(())
+    }
+
+    /// How many times the local-hash after-acquire barrier was hit.
+    pub async fn test_local_hash_after_acquire_hold_count(
+        &self,
+    ) -> Result<u64, Error> {
+        let faults = self.test_faults()?;
+        let count = faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .local_hash_after_acquire_hold_count();
         Ok(count)
     }
 
@@ -4546,6 +4760,20 @@ impl Api {
             )))
             .await
             .is_ok())
+    }
+
+    /// Test-only: last supervised target stored for one subject, if
+    /// any round set one. Lets a test prove the type pin selected the
+    /// right objective instead of only reading the request wire.
+    pub async fn test_update_pending_target(
+        &self,
+        subject_id: DigestIdentifier,
+    ) -> Result<Option<Option<u64>>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .update_pending_target(&subject_id.to_string()))
     }
 
     /// Test-only: whether a dead supervised round was recorded for
@@ -5291,6 +5519,40 @@ impl Api {
                 received: "other".to_owned(),
             }),
         }
+    }
+
+    /// Records a dead supervised round directly on the global
+    /// distributor. Lets tests force the 8-per-subject and 256-subject
+    /// bounds without exhausting real updates.
+    pub async fn test_note_dead_supervised_round(
+        &self,
+        subject_id: DigestIdentifier,
+        generation: u64,
+        target_sn: u64,
+    ) -> Result<(), Error> {
+        use crate::distribution::worker::{DistriWorker, DistriWorkerMessage};
+        let actor = self
+            .system
+            .get_actor::<DistriWorker>(&ActorPath::from(
+                "/user/node/distributor".to_owned(),
+            ))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "global distributor not found".to_owned(),
+            })?;
+        actor
+            .ask(DistriWorkerMessage::NoteDeadSupervisedRound {
+                subject_id,
+                generation,
+                target_sn,
+            })
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "dead-round record failed".to_owned(),
+            })?;
+        Ok(())
     }
 
     /// Whether the subject currently has live requesters: a stale

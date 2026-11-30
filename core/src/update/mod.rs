@@ -216,6 +216,22 @@ impl Update {
         self.pending_target_sn = None;
     }
 
+    #[cfg(feature = "test")]
+    fn note_pending_target(&self, ctx: &ActorContext<Self>) {
+        if let Some(faults) = ctx
+            .system()
+            .get_helper::<crate::helpers::network::test_faults::SharedFaultRegistry>(
+                "test_faults",
+            )
+            && let Ok(mut faults) = faults.lock()
+        {
+            faults.note_update_pending_target(
+                self.subject_id.to_string(),
+                self.pending_target_sn,
+            );
+        }
+    }
+
     async fn stop_active_updaters(
         &self,
         ctx: &ActorContext<Self>,
@@ -564,7 +580,36 @@ impl Handler<Self> for Update {
                 // child names, offer rounds, copy versions and
                 // completions all move together, so a retained answer
                 // from the previous sweep never passes the new
-                // filters.
+                // filters. Dead records from previous incarnations are
+                // cleared so a reused generation number cannot collide;
+                // their late batches become unknown and stay fail-closed.
+                for path in [
+                    ActorPath::from("/user/node/distributor".to_owned()),
+                    ActorPath::from(format!(
+                        "/user/node/distributor_{}",
+                        self.subject_id
+                    )),
+                ] {
+                    if let Ok(worker) =
+                        ctx.system().get_actor::<DistriWorker>(&path).await
+                    {
+                        if let Err(e) = worker
+                            .tell(
+                                DistriWorkerMessage::ClearDeadSupervisedRounds {
+                                    subject_id: self.subject_id.clone(),
+                                },
+                            )
+                            .await
+                        {
+                            debug!(
+                                msg_type = "Run",
+                                subject_id = %self.subject_id,
+                                error = %e,
+                                "Clear of dead rounds found no worker"
+                            );
+                        }
+                    }
+                }
                 self.retry_round = self.retry_round.saturating_add(1);
                 self.all_witnesses = witnesses;
                 self.our_sn = our_sn;
@@ -649,35 +694,94 @@ impl Handler<Self> for Update {
                         attempt = attempt,
                         "Update retry round exhausted before reaching target"
                     );
-                    // The round dies uncertified: record its
-                    // generation and target outside the supervisor
-                    // so a late batch naming it is not mistaken
-                    // for an unsupervised copy. Best effort: a
-                    // missing distributor only loses the record.
-                    // Both the node-level and the per-subject
-                    // workers can process a late batch, so both
-                    // remember the dead round.
+                    // The round dies uncertified: record every
+                    // generation that can still answer late, so none
+                    // is mistaken for an unsupervised copy. The window
+                    // covers the last eight generations; older ones are
+                    // fail-closed as unknown. Both workers can process
+                    // a late batch, so both must confirm the record
+                    // before the supervisor stops.
                     let target =
                         self.pending_target_sn.unwrap_or(expected_target_sn);
-                    for path in [
-                        ActorPath::from("/user/node/distributor".to_owned()),
-                        ActorPath::from(format!(
-                            "/user/node/distributor_{}",
-                            self.subject_id
-                        )),
-                    ] {
-                        if let Ok(worker) =
-                            ctx.system().get_actor::<DistriWorker>(&path).await
-                        {
-                            let _ = worker
-                                .tell(
-                                    DistriWorkerMessage::NoteDeadSupervisedRound {
-                                        subject_id: self.subject_id.clone(),
-                                        generation: self.retry_round,
-                                        target_sn: target,
-                                    },
-                                )
-                                .await;
+                    let first = self.retry_round.saturating_sub(7).max(1);
+                    let global_path =
+                        ActorPath::from("/user/node/distributor".to_owned());
+                    let per_path = ActorPath::from(format!(
+                        "/user/node/distributor_{}",
+                        self.subject_id
+                    ));
+                    match ctx
+                        .system()
+                        .get_actor::<DistriWorker>(&global_path)
+                        .await
+                    {
+                        Ok(worker) => {
+                            for generation in first..=self.retry_round {
+                                if let Err(e) = worker
+                                    .ask(
+                                        DistriWorkerMessage::NoteDeadSupervisedRound {
+                                            subject_id: self.subject_id.clone(),
+                                            generation,
+                                            target_sn: target,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    error!(
+                                        msg_type = "RetryRound",
+                                        subject_id = %self.subject_id,
+                                        generation = generation,
+                                        error = %e,
+                                        "Failed to record dead supervised round"
+                                    );
+                                    return Err(crash_system(ctx, e).await);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            error!(
+                                msg_type = "RetryRound",
+                                subject_id = %self.subject_id,
+                                error = %e,
+                                "Global distributor missing for dead-round record"
+                            );
+                            return Err(crash_system(ctx, e).await);
+                        }
+                    }
+                    match ctx
+                        .system()
+                        .get_actor::<DistriWorker>(&per_path)
+                        .await
+                    {
+                        Ok(worker) => {
+                            for generation in first..=self.retry_round {
+                                if let Err(e) = worker
+                                    .ask(
+                                        DistriWorkerMessage::NoteDeadSupervisedRound {
+                                            subject_id: self.subject_id.clone(),
+                                            generation,
+                                            target_sn: target,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    warn!(
+                                        msg_type = "RetryRound",
+                                        subject_id = %self.subject_id,
+                                        generation = generation,
+                                        error = %e,
+                                        "Per-subject dead-round record failed"
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                msg_type = "RetryRound",
+                                subject_id = %self.subject_id,
+                                error = %e,
+                                "Per-subject distributor missing for dead-round record"
+                            );
                         }
                     }
                     ctx.stop(None).await;
@@ -830,6 +934,8 @@ impl Handler<Self> for Update {
                                 keep_running = true;
                                 self.pending_target_sn =
                                     Some(expected_target_sn);
+                                #[cfg(feature = "test")]
+                                self.note_pending_target(ctx);
                                 // A running actor without its retry timer
                                 // waits for a round that never comes: timer
                                 // scheduling is local infrastructure, fail
@@ -876,6 +982,8 @@ impl Handler<Self> for Update {
                             }
                             keep_running = true;
                             self.pending_target_sn = Some(floor);
+                            #[cfg(feature = "test")]
+                            self.note_pending_target(ctx);
                         }
 
                         if let UpdateType::Request { id, subject_id } =
@@ -962,11 +1070,27 @@ impl Handler<Self> for Update {
                 // abandoning the acquisition. A mailbox delivery that
                 // arrives after the stop drains the same way.
                 if round != self.retry_round {
-                    let current_sn =
-                        get_local_subject_sn(ctx, &self.subject_id)
-                            .await
-                            .ok()
-                            .flatten();
+                    let current_sn = match get_local_subject_sn(
+                        ctx,
+                        &self.subject_id,
+                    )
+                    .await
+                    {
+                        Ok(current_sn) => current_sn,
+                        Err(e) => {
+                            error!(
+                                msg_type = "DistributionDone",
+                                subject_id = %self.subject_id,
+                                error = %e,
+                                "Stale completion cannot read local tip"
+                            );
+                            #[cfg(any(test, feature = "test"))]
+                            crate::model::common::subject::note_stale_read_error(
+                                &self.subject_id.to_string(),
+                            );
+                            return Err(e);
+                        }
+                    };
                     if self
                         .pending_target_sn
                         .is_some_and(|t| current_sn.is_some_and(|s| s >= t))
@@ -975,6 +1099,8 @@ impl Handler<Self> for Update {
                             ctx.cancel_timer(key);
                         }
                         self.pending_target_sn = None;
+                        #[cfg(feature = "test")]
+                        self.note_pending_target(ctx);
                         self.trigger_deferred_if_governance(ctx).await;
                         ctx.stop(None).await;
                     }
@@ -992,6 +1118,8 @@ impl Handler<Self> for Update {
                     ctx.cancel_timer(key);
                 }
                 self.pending_target_sn = None;
+                #[cfg(feature = "test")]
+                self.note_pending_target(ctx);
                 self.trigger_deferred_if_governance(ctx).await;
                 ctx.stop(None).await;
             }

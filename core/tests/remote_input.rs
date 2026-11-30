@@ -25595,6 +25595,578 @@ async fn remote_concurrent_divergent_transfer_is_not_proven_or_acknowledged() {
     drop(rita_dirs);
 }
 
+#[test(tokio::test)]
+async fn remote_concurrent_aux_reads_have_independent_leases() {
+    async fn poll_sn(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+        want: u64,
+    ) {
+        for _ in 0..600 {
+            if let Ok(state) = api.get_subject_state(subject_id.clone()).await {
+                if state.sn == want {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timeout waiting for sn {want}");
+    }
+    async fn held_acks(api: &ave_core::Api) -> Vec<DigestIdentifier> {
+        api.test_held_outbound()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| match m.message {
+                ActorMessage::DistributionLastEventRes { event_hash } => {
+                    Some(event_hash)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    async fn inject_push_to(
+        api: &ave_core::Api,
+        from: &PublicKey,
+        ledger: Ledger,
+        receiver_actor: String,
+    ) {
+        let receiver = PublicKey::from_str(api.public_key()).expect("node key");
+        api.test_inject_inbound(
+            NetworkMessage::new(
+                ComunicateInfo {
+                    request_id: String::new(),
+                    version: 0,
+                    receiver,
+                    receiver_actor,
+                },
+                ActorMessage::DistributionLastEventReq {
+                    ledger: Box::new(ledger),
+                },
+            ),
+            from,
+        )
+        .await
+        .unwrap();
+    }
+    let (mut nodes, dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let alice_keys = nodes[1].keys.clone();
+    let boot_addr = nodes[0].listen_address.clone();
+    let boot_peer = nodes[0].api.peer_id().to_string();
+    let rita_signer = Ed25519Signer::generate().unwrap();
+    let rita_key = PublicKey::new(
+        ave_common::identity::keys::DSAlgorithm::Ed25519,
+        rita_signer.public_key_bytes(),
+    )
+    .unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&alice]).await;
+    emit_fact(&owner, governance_id.clone(), json!({"members": { "add": [{"name": "Alice", "key": alice.public_key()}, {"name": "Rita", "key": rita_key.to_string()}]}, "schemas": { "add": [{"id": "Example", "contract": EXAMPLE_CONTRACT, "initial_value": {"one": 0, "two": 0, "three": 0}}]}, "roles": {"governance": {"add": {"witness": ["Alice"]}}, "schema": [{"schema_id": "Example", "add": {"evaluator": [{"name": "Owner", "namespace": []}], "validator": [{"name": "Owner", "namespace": []}], "witness": [{"name": "Owner", "namespace": []}, {"name": "Rita", "namespace": []}], "creator": [{"name": "Alice", "namespace": [], "quantity": "infinity"}], "issuer": [{"name": "Alice", "namespace": []}]}}]}}), true).await.unwrap();
+    alice.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&alice, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let rita_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut rita_node, rita_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Addressable,
+        listen_address: format!("/memory/{rita_port}"),
+        peers: vec![RoutingNode {
+            peer_id: boot_peer.clone(),
+            address: vec![boot_addr.clone()],
+        }],
+        always_accept: true,
+        keys: Some(ave_common::identity::keys::KeyPair::Ed25519(rita_signer)),
+        ..Default::default()
+    })
+    .await;
+    let rita = rita_node.api.clone();
+    node_running(&rita).await.unwrap();
+    rita.authorize_governance(
+        governance_id.clone(),
+        ave_core::auth::AuthWitness::One(
+            PublicKey::from_str(owner.public_key()).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    rita.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&rita, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let alice_key = PublicKey::from_str(alice.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLedgerRes,
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        alice
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(
+                    PublicKey::from_str(rita.public_key()).expect("node key"),
+                ),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    for message in [
+        FaultMessage::DistributionLastEventRes,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        rita.test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message,
+            peer: Some(alice_key.clone()),
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    }
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    for data in [1u64, 2] {
+        emit_fact(
+            &alice,
+            subject_id.clone(),
+            json!({"ModOne": {"data": data}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    emit_transfer(&alice, subject_id.clone(), rita_key.clone(), true)
+        .await
+        .unwrap();
+    let history = alice
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap();
+    let hfind = |sn: u64| {
+        history
+            .iter()
+            .find(|event| event.sn == sn)
+            .expect("history")
+            .clone()
+    };
+    let transfer_a = hfind(3);
+    let fact2 = hfind(2);
+    let hash_a = transfer_a.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    let fact_ok = match &fact2.protocols {
+        Protocols::TrackerFactFull { evaluation, .. } => {
+            evaluation.evaluator_response_ok().expect("ok")
+        }
+        _ => panic!("full"),
+    };
+    let transfer_b = forge_ok_evaluation(&transfer_a, fact_ok, &alice_keys);
+    inject_ledger_batch(
+        &rita,
+        &alice_key,
+        vec![hfind(0), hfind(1), fact2.clone()],
+        None,
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 2).await;
+    inject_push_to(
+        &rita,
+        &alice_key,
+        transfer_a.clone(),
+        "/user/node/distributor".to_owned(),
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 3).await;
+    let sub_path = format!("/user/node/distributor_{subject_id}");
+    rita.test_ensure_distributor(subject_id.clone())
+        .await
+        .unwrap();
+    rita.test_pause_local_hash_after_acquire(true)
+        .await
+        .unwrap();
+    inject_push_to(
+        &rita,
+        &alice_key,
+        transfer_b.clone(),
+        "/user/node/distributor".to_owned(),
+    )
+    .await;
+    inject_push_to(&rita, &alice_key, transfer_b.clone(), sub_path.clone())
+        .await;
+    for _ in 0..300 {
+        if rita
+            .test_local_hash_after_acquire_hold_count()
+            .await
+            .unwrap_or(0)
+            >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        rita.test_local_hash_after_acquire_hold_count()
+            .await
+            .unwrap()
+            >= 2,
+        "both readers must park holding leases"
+    );
+    let requesters =
+        rita.test_list_requesters(subject_id.clone()).await.unwrap();
+    assert!(
+        requesters.len() >= 2,
+        "concurrent reads must own independent leases, got {requesters:?}"
+    );
+    assert!(
+        requesters.iter().all(|r| r.matches(":").count() >= 2),
+        "requesters must be unique per read, got {requesters:?}"
+    );
+    rita.test_pause_local_hash_after_acquire(false)
+        .await
+        .unwrap();
+    poll_sn(&rita, &subject_id, 3).await;
+    for _ in 0..10 {
+        let _ = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .unwrap_or_default();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        !held_acks(&rita).await.contains(
+            &transfer_b.ledger_hash(HashAlgorithm::Blake3).expect("hash")
+        ),
+        "divergent never ACKed"
+    );
+    let stored_hash = rita
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.sn == 3)
+        .expect("SN3")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored_hash, hash_a);
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    rita_node.token.cancel();
+    join_all(
+        nodes
+            .iter_mut()
+            .flat_map(|node| node.handler.iter_mut())
+            .chain(rita_node.handler.iter_mut()),
+    )
+    .await;
+    drop(nodes);
+    drop(dirs);
+    drop(rita_node);
+    drop(rita_dirs);
+}
+
+#[test(tokio::test)]
+async fn remote_divergent_variant_reaches_pre_ack_recheck() {
+    async fn poll_sn(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+        want: u64,
+    ) {
+        for _ in 0..600 {
+            if let Ok(state) = api.get_subject_state(subject_id.clone()).await {
+                if state.sn == want {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timeout waiting for sn {want}");
+    }
+    async fn held_acks(api: &ave_core::Api) -> Vec<DigestIdentifier> {
+        api.test_held_outbound()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|message| match message.message {
+                ActorMessage::DistributionLastEventRes { event_hash } => {
+                    Some(event_hash)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    async fn inject_push_to(
+        api: &ave_core::Api,
+        from: &PublicKey,
+        ledger: Ledger,
+        receiver_actor: String,
+    ) {
+        let receiver = PublicKey::from_str(api.public_key()).expect("node key");
+        api.test_inject_inbound(
+            NetworkMessage::new(
+                ComunicateInfo {
+                    request_id: String::new(),
+                    version: 0,
+                    receiver,
+                    receiver_actor,
+                },
+                ActorMessage::DistributionLastEventReq {
+                    ledger: Box::new(ledger),
+                },
+            ),
+            from,
+        )
+        .await
+        .unwrap();
+    }
+    let (mut nodes, dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let alice_keys = nodes[1].keys.clone();
+    let boot_addr = nodes[0].listen_address.clone();
+    let boot_peer = nodes[0].api.peer_id().to_string();
+    let rita_signer = Ed25519Signer::generate().unwrap();
+    let rita_key = PublicKey::new(
+        ave_common::identity::keys::DSAlgorithm::Ed25519,
+        rita_signer.public_key_bytes(),
+    )
+    .unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&alice]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": { "add": [
+                {"name": "Alice", "key": alice.public_key()},
+                {"name": "Rita", "key": rita_key.to_string()},
+            ]},
+            "schemas": { "add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0}
+            }]},
+            "roles": {
+                "governance": {"add": {"witness": ["Alice"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [{"name": "Owner", "namespace": []}, {"name": "Rita", "namespace": []}],
+                        "creator": [{"name": "Alice", "namespace": [], "quantity": "infinity"}],
+                        "issuer": [{"name": "Alice", "namespace": []}]
+                    }
+                }]
+            }
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    alice.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&alice, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let rita_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut rita_node, rita_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Addressable,
+        listen_address: format!("/memory/{rita_port}"),
+        peers: vec![RoutingNode {
+            peer_id: boot_peer.clone(),
+            address: vec![boot_addr.clone()],
+        }],
+        always_accept: true,
+        keys: Some(ave_common::identity::keys::KeyPair::Ed25519(rita_signer)),
+        ..Default::default()
+    })
+    .await;
+    let rita = rita_node.api.clone();
+    node_running(&rita).await.unwrap();
+    rita.authorize_governance(
+        governance_id.clone(),
+        ave_core::auth::AuthWitness::One(
+            PublicKey::from_str(owner.public_key()).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    rita.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&rita, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let alice_key = PublicKey::from_str(alice.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLedgerRes,
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        alice
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(
+                    PublicKey::from_str(rita.public_key()).expect("node key"),
+                ),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    for message in [
+        FaultMessage::DistributionLastEventRes,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        rita.test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message,
+            peer: Some(alice_key.clone()),
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    }
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    for data in [1u64, 2] {
+        emit_fact(
+            &alice,
+            subject_id.clone(),
+            json!({"ModOne": {"data": data}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    emit_transfer(&alice, subject_id.clone(), rita_key.clone(), true)
+        .await
+        .unwrap();
+    let history = alice
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap();
+    let hfind = |sn: u64| {
+        history
+            .iter()
+            .find(|event| event.sn == sn)
+            .expect("history")
+            .clone()
+    };
+    let transfer_a = hfind(3);
+    let fact2 = hfind(2);
+    let hash_a = transfer_a.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    let fact_ok = match &fact2.protocols {
+        Protocols::TrackerFactFull { evaluation, .. } => {
+            evaluation.evaluator_response_ok().expect("ok")
+        }
+        _ => panic!("full fact"),
+    };
+    let transfer_b = forge_ok_evaluation(&transfer_a, fact_ok, &alice_keys);
+    let hash_b = transfer_b.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    assert_ne!(hash_b, hash_a);
+    inject_ledger_batch(
+        &rita,
+        &alice_key,
+        vec![hfind(0), hfind(1), fact2.clone()],
+        None,
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 2).await;
+    // Apply the winner first through the global worker.
+    inject_push_to(
+        &rita,
+        &alice_key,
+        transfer_a.clone(),
+        "/user/node/distributor".to_owned(),
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 3).await;
+    // Park the divergent variant at the post-update pre-ACK recheck:
+    // it already lost the apply race, so only the hash comparison
+    // decides, with zero ACK, zero effects and zero requesters.
+    let sub_path = format!("/user/node/distributor_{subject_id}");
+    rita.test_ensure_distributor(subject_id.clone())
+        .await
+        .unwrap();
+    rita.test_pause_stale_pre_ack(true).await.unwrap();
+    inject_push_to(&rita, &alice_key, transfer_b.clone(), sub_path.clone())
+        .await;
+    for _ in 0..300 {
+        if rita.test_stale_pre_ack_hold_count().await.unwrap_or(0) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        rita.test_stale_pre_ack_hold_count().await.unwrap(),
+        1,
+        "divergent must park at pre-ACK recheck"
+    );
+    rita.test_pause_stale_pre_ack(false).await.unwrap();
+    for _ in 0..10 {
+        assert!(
+            !held_acks(&rita).await.contains(&hash_b),
+            "divergent never ACKed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !rita
+            .test_has_live_requesters(subject_id.clone())
+            .await
+            .unwrap_or(false),
+        "no requester survives the divergent pre-ACK"
+    );
+    let stored_hash = rita
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap()
+        .iter()
+        .find(|event| event.sn == 3)
+        .expect("SN3")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored_hash, hash_a);
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    rita_node.token.cancel();
+    join_all(
+        nodes
+            .iter_mut()
+            .flat_map(|node| node.handler.iter_mut())
+            .chain(rita_node.handler.iter_mut()),
+    )
+    .await;
+    drop(nodes);
+    drop(dirs);
+    drop(rita_node);
+    drop(rita_dirs);
+}
+
 /// Runs one fragmented-push case: the first send fails either on
 /// the initial fragment or, with two sends held back first, on an
 /// intermediate one. Fresh nodes per case so no retry or assembly
@@ -25771,7 +26343,9 @@ async fn fragmented_push_retry_case(intermediate: bool) {
     );
 
     // The resent group keeps the identity of the failed first send:
-    // the fact hash pins it byte-exactly on both sides.
+    // the fact hash pins it byte-exactly on both sides. Poll by state,
+    // never by the receiver tip alone: the apply precedes its ack, the
+    // ack transport and its processing in the emitter.
     let fact_hash = a
         .test_get_tracker_ledger(subject_id.clone(), 1)
         .await
@@ -25780,6 +26354,19 @@ async fn fragmented_push_retry_case(intermediate: bool) {
         .expect("applied fact")
         .ledger_hash(HashAlgorithm::Blake3)
         .expect("fact hash");
+    for _ in 0..300 {
+        let (initial_failures, resends, acks, live_groups, live_timers) =
+            b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+        if initial_failures == 1
+            && !resends.is_empty()
+            && resends.iter().all(|group| group == &fact_hash)
+            && acks == 1
+            && (live_groups, live_timers) == (0, 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let (initial_failures, resends, acks, live_groups, live_timers) =
         b.test_push_frag_stats(subject_id.clone()).await.unwrap();
     assert_eq!(
@@ -25797,6 +26384,24 @@ async fn fragmented_push_retry_case(intermediate: bool) {
         (0, 0),
         "no group or timer may stay pending on the sender"
     );
+    // Stability in both ends: the ack stays exactly one and no group,
+    // timer or assembly reappears while quiescent.
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (failures, _, stable_acks, groups, timers) =
+            b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+        assert_eq!(failures, 1, "the initial failure stays pinned");
+        assert_eq!(stable_acks, 1, "the ack stays exactly one");
+        assert_eq!(
+            (groups, timers),
+            (0, 0),
+            "no group or timer may reappear while quiescent"
+        );
+        let (assemblies, _, _, _, expired) =
+            a.test_fragment_stats().await.unwrap();
+        assert_eq!(assemblies, 0, "no live assembly may reappear");
+        assert_eq!(expired, 0, "no assembly may expire while quiescent");
+    }
     let (r_failures, r_resends, r_acks, r_groups, r_timers) =
         a.test_push_frag_stats(subject_id.clone()).await.unwrap();
     assert_eq!(
@@ -25847,6 +26452,188 @@ async fn fragmented_push_retry_case(intermediate: bool) {
 async fn fragmented_push_retries_after_initial_fragment_send_failure() {
     fragmented_push_retry_case(false).await;
     fragmented_push_retry_case(true).await;
+}
+
+/// An exhausted fragmented push closes its group exactly once: the
+/// retry path and the timeout path must not both close the same
+/// entry, or the counters go negative. No ack, no leak, no negative.
+#[test(tokio::test)]
+async fn fragmented_push_exhaustion_closes_once() {
+    let cap = ave_network::MAX_APP_MESSAGE_BYTES as usize;
+    let mut nodes = vec![];
+    let mut dirs = vec![];
+    let port: u16 = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (boot, mut d) = create_node(CreateNodeConfig {
+        node_type: NodeType::Bootstrap,
+        listen_address: format!("/memory/{port}"),
+        peers: vec![],
+        always_accept: true,
+        is_service: true,
+        network_max_message_bytes: Some(cap),
+        ..Default::default()
+    })
+    .await;
+    dirs.append(&mut d);
+    node_running(&boot.api).await.unwrap();
+    nodes.push(boot);
+    let boot_peer = nodes[0].api.peer_id().to_string();
+    let boot_addr = nodes[0].listen_address.clone();
+    for _ in 0..2 {
+        let port: u16 = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let (node, mut d) = create_node(CreateNodeConfig {
+            node_type: NodeType::Addressable,
+            listen_address: format!("/memory/{port}"),
+            peers: vec![RoutingNode {
+                peer_id: boot_peer.clone(),
+                address: vec![boot_addr.clone()],
+            }],
+            always_accept: true,
+            is_service: true,
+            network_max_message_bytes: Some(cap),
+            ledger_batch_size: Some(100),
+            ..Default::default()
+        })
+        .await;
+        dirs.append(&mut d);
+        node_running(&node.api).await.unwrap();
+        nodes.push(node);
+    }
+    let (a, b) = (nodes[1].api.clone(), nodes[2].api.clone());
+    let a_key = PublicKey::from_str(&a.public_key()).unwrap();
+
+    let governance_id = create_and_authorize_governance(&b, vec![&a]).await;
+    emit_fact(
+        &b,
+        governance_id.clone(),
+        json!({
+            "members": { "add": [
+                { "name": "A", "key": a.public_key() },
+            ]},
+            "schemas": { "add": [
+                {
+                    "id": "Big",
+                    "contract": ave_core::test_contracts::CHANGED_SCHEMA_CONTRACT,
+                    "initial_value": {"data": ""},
+                },
+            ]},
+            "roles": {
+                "schema": [
+                    {
+                        "schema_id": "Big",
+                        "add": {
+                            "evaluator": [{"name": "Owner", "namespace": []}],
+                            "validator": [{"name": "Owner", "namespace": []}],
+                            "witness": [
+                                {"name": "Owner", "namespace": []},
+                                {"name": "A", "namespace": []},
+                            ],
+                            "creator": [
+                                {
+                                    "name": "Owner",
+                                    "namespace": [],
+                                    "quantity": "infinity",
+                                },
+                                {
+                                    "name": "A",
+                                    "namespace": [],
+                                    "quantity": "infinity",
+                                },
+                            ],
+                            "issuer": [{"name": "Owner", "namespace": []}],
+                        },
+                    },
+                ],
+            },
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    get_subject(&b, governance_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+    a.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&a, governance_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+
+    // Drop every fragment to the receiver: no ack can ever arrive, so
+    // the sender must exhaust its tries and close exactly once.
+    b.test_install_fault(FaultRule {
+        direction: FaultDirection::Outbound,
+        message: FaultMessage::DistributionLedgerFrag,
+        peer: Some(a_key.clone()),
+        remaining: None,
+        action: FaultAction::Drop,
+    })
+    .await
+    .unwrap();
+    let (subject_id, _) =
+        create_subject(&b, governance_id.clone(), "Big", "", true)
+            .await
+            .unwrap();
+    let bulk = "y".repeat(1200 * 1024);
+    emit_fact(
+        &b,
+        subject_id.clone(),
+        json!({"ChangeData": {"data": bulk}}),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Poll until the group and timer are gone: exhaustion closed them.
+    for _ in 0..300 {
+        let (_, _, acks, live_groups, live_timers) =
+            b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+        if acks == 0 && live_groups == 0 && live_timers == 0 {
+            // The group opened once, so zero now means exactly one
+            // close; a double close would read negative.
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (initial_failures, resends, acks, live_groups, live_timers) =
+        b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+    assert_eq!(acks, 0, "no ack may arrive when every fragment drops");
+    assert!(
+        !resends.is_empty(),
+        "the retry must resend before exhausting"
+    );
+    assert_eq!(
+        (live_groups, live_timers),
+        (0, 0),
+        "exhaustion must leave no group or timer, got ({live_groups}, {live_timers})"
+    );
+    assert!(
+        live_groups >= 0 && live_timers >= 0,
+        "counters must never go negative, got ({live_groups}, {live_timers})"
+    );
+    assert_eq!(
+        initial_failures, 0,
+        "dropped sends are not send failures, got {initial_failures}"
+    );
+    // Stability: no negative drift and no late ack while quiescent.
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_, _, stable_acks, groups, timers) =
+            b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+        assert_eq!(stable_acks, 0, "no late ack may appear");
+        assert_eq!(
+            (groups, timers),
+            (0, 0),
+            "no group or timer may reappear, got ({groups}, {timers})"
+        );
+        assert!(
+            groups >= 0 && timers >= 0,
+            "counters must never go negative while quiescent"
+        );
+    }
+
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
 }
 
 // The verified sender must switch mid-copy: a continuation still
@@ -25906,6 +26693,24 @@ async fn remote_update_switches_verified_sender_mid_copy() {
                 })
                 .collect();
             if matching.len() == 1 {
+                // Stability: the single continuation must not gain a
+                // duplicate while held. The first snapshot alone cannot
+                // prove absence of duplicates.
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let stable: Vec<_> = held_reqs_to(api, peer)
+                        .await
+                        .into_iter()
+                        .filter(|(s, a, _, al)| {
+                            s == subject && *a == actual && *al == already
+                        })
+                        .collect();
+                    assert_eq!(
+                        stable.len(),
+                        1,
+                        "no duplicate continuation may appear while held, got {stable:?}"
+                    );
+                }
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -26952,6 +27757,78 @@ async fn test_truncation_window_only_built_for_is_all() {
 
     // Partial suffix: still no window build, and the worker asks for
     // the continuation instead of treating the batch as complete.
+    // The continuation must be pinned by poll before reading any
+    // counter: the tip can become visible before the worker emits its
+    // request, so only this barrier proves the continuation ran.
+    async fn wait_exact_continuation(
+        api: &ave_core::Api,
+        peer: &PublicKey,
+        subject: &DigestIdentifier,
+        actual: Option<u64>,
+    ) {
+        for _ in 0..300 {
+            let matching: Vec<_> = api
+                .test_held_outbound()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| match &m.message {
+                    ActorMessage::DistributionLedgerReq {
+                        subject_id,
+                        actual_sn,
+                        ..
+                    } => {
+                        subject_id == subject
+                            && *actual_sn == actual
+                            && &m.info.receiver == peer
+                    }
+                    _ => false,
+                })
+                .collect();
+            if matching.len() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "expected exactly one held continuation for {subject} with actual {actual:?}"
+        );
+    }
+
+    async fn assert_continuation_stable(
+        api: &ave_core::Api,
+        peer: &PublicKey,
+        subject: &DigestIdentifier,
+        actual: Option<u64>,
+    ) {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let matching: Vec<_> = api
+                .test_held_outbound()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| match &m.message {
+                    ActorMessage::DistributionLedgerReq {
+                        subject_id,
+                        actual_sn,
+                        ..
+                    } => {
+                        subject_id == subject
+                            && *actual_sn == actual
+                            && &m.info.receiver == peer
+                    }
+                    _ => false,
+                })
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "no duplicate continuation may appear while held, got {matching:?}"
+            );
+        }
+    }
+
     receiver
         .test_install_fault(FaultRule {
             direction: FaultDirection::Outbound,
@@ -26970,6 +27847,8 @@ async fn test_truncation_window_only_built_for_is_all() {
     )
     .await;
     wait_tip(&receiver, &partial_subject, 1).await;
+    wait_exact_continuation(&receiver, &sender_key, &partial_subject, Some(1))
+        .await;
     assert_eq!(
         receiver
             .test_truncation_window_calls(partial_subject.clone())
@@ -26978,23 +27857,13 @@ async fn test_truncation_window_only_built_for_is_all() {
         0,
         "a partial batch must skip the truncation window"
     );
-    let partial_continued = receiver
-        .test_held_outbound()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .any(|m| match m.message {
-            ActorMessage::DistributionLedgerReq {
-                subject_id,
-                actual_sn,
-                ..
-            } => subject_id == partial_subject && actual_sn == Some(1),
-            _ => false,
-        });
-    assert!(
-        partial_continued,
-        "a partial batch must request its continuation"
-    );
+    assert_continuation_stable(
+        &receiver,
+        &sender_key,
+        &partial_subject,
+        Some(1),
+    )
+    .await;
 
     // Record a firm proof above the offered fact. The batch claiming
     // completeness below that floor is truncated: it may apply the
@@ -27021,7 +27890,12 @@ async fn test_truncation_window_only_built_for_is_all() {
     )
     .await;
     // The offered prefix applies, but the copy does not complete.
+    // Pin the single continuation before reading window, supervisor
+    // and proof: production makes the event visible before requesting
+    // the continuation, so tip-first reads cannot prove ordering.
     wait_tip(&receiver, &complete_subject, 1).await;
+    wait_exact_continuation(&receiver, &sender_key, &complete_subject, Some(1))
+        .await;
     assert_eq!(
         receiver
             .test_truncation_window_calls(complete_subject.clone())
@@ -27037,22 +27911,29 @@ async fn test_truncation_window_only_built_for_is_all() {
             .unwrap(),
         "a truncated response must not certify DistributionDone"
     );
-    let complete_continued = receiver
-        .test_held_outbound()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .any(|m| match m.message {
-            ActorMessage::DistributionLedgerReq {
-                subject_id,
-                actual_sn,
-                ..
-            } => subject_id == complete_subject && actual_sn == Some(1),
-            _ => false,
-        });
+    assert_continuation_stable(
+        &receiver,
+        &sender_key,
+        &complete_subject,
+        Some(1),
+    )
+    .await;
+    // Stability: no duplicate, supervisor still alive and the future
+    // proof still unconsumed after the quiescence window.
     assert!(
-        complete_continued,
-        "a truncated response must request the missing suffix"
+        receiver
+            .test_update_alive(complete_subject.clone())
+            .await
+            .unwrap(),
+        "the supervisor must stay alive while quiescent"
+    );
+    assert_eq!(
+        receiver
+            .test_truncation_window_calls(complete_subject.clone())
+            .await
+            .unwrap(),
+        1,
+        "no duplicate window build may appear while quiescent"
     );
     assert_eq!(
         receiver

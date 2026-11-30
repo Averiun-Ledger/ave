@@ -212,6 +212,10 @@ pub struct TestFaultRegistry {
     single_updated_paused: bool,
     verify_before_sn_holds: u64,
     verify_before_sn_paused: bool,
+    stale_pre_ack_holds: u64,
+    stale_pre_ack_paused: bool,
+    local_hash_after_acquire_holds: u64,
+    local_hash_after_acquire_paused: bool,
     single_push_attempts: std::collections::HashMap<String, u64>,
     pre_purge_holds: u64,
     pre_purge_paused: bool,
@@ -226,6 +230,7 @@ pub struct TestFaultRegistry {
     dead_supervised_rounds: Vec<(String, u64, u64)>,
     fail_next_sink: bool,
     fail_next_node_register: bool,
+    update_pending_targets: std::collections::HashMap<String, Option<u64>>,
 }
 
 impl TestFaultRegistry {
@@ -253,6 +258,10 @@ impl TestFaultRegistry {
             single_updated_paused: false,
             verify_before_sn_holds: 0,
             verify_before_sn_paused: false,
+            stale_pre_ack_holds: 0,
+            stale_pre_ack_paused: false,
+            local_hash_after_acquire_holds: 0,
+            local_hash_after_acquire_paused: false,
             single_push_attempts: std::collections::HashMap::new(),
             pre_purge_holds: 0,
             pre_purge_paused: false,
@@ -267,6 +276,7 @@ impl TestFaultRegistry {
             dead_supervised_rounds: Vec::new(),
             fail_next_sink: false,
             fail_next_node_register: false,
+            update_pending_targets: std::collections::HashMap::new(),
         }
     }
 
@@ -444,6 +454,42 @@ impl TestFaultRegistry {
         self.verify_before_sn_paused
     }
 
+    /// Records a stale pre-ACK barrier hit: a same-SN push that lost
+    /// the apply race parks before re-reading the local tip, so a test
+    /// can drive the divergent variant to the hash comparison that
+    /// must deny the ACK without effects.
+    pub fn note_stale_pre_ack_hold(&mut self) {
+        self.stale_pre_ack_holds += 1;
+    }
+
+    pub fn stale_pre_ack_hold_count(&self) -> u64 {
+        self.stale_pre_ack_holds
+    }
+
+    pub fn set_stale_pre_ack_paused(&mut self, paused: bool) {
+        self.stale_pre_ack_paused = paused;
+    }
+
+    pub fn stale_pre_ack_paused(&self) -> bool {
+        self.stale_pre_ack_paused
+    }
+
+    pub fn note_local_hash_after_acquire_hold(&mut self) {
+        self.local_hash_after_acquire_holds += 1;
+    }
+
+    pub fn local_hash_after_acquire_hold_count(&self) -> u64 {
+        self.local_hash_after_acquire_holds
+    }
+
+    pub fn set_local_hash_after_acquire_paused(&mut self, paused: bool) {
+        self.local_hash_after_acquire_paused = paused;
+    }
+
+    pub fn local_hash_after_acquire_paused(&self) -> bool {
+        self.local_hash_after_acquire_paused
+    }
+
     /// Records the attempt a single-push entry point assigned for a
     /// subject, so a test can tell the skipped push apart from the
     /// parked batch it interleaves with. First assignment wins:
@@ -603,6 +649,26 @@ impl TestFaultRegistry {
 
     pub fn tracker_sync_version_paused(&self) -> bool {
         self.tracker_sync_version_paused
+    }
+
+    /// Records the supervised target stored for a subject, so a test
+    /// can prove the type pin selected the right objective instead of
+    /// only reading the request on the wire.
+    pub fn note_update_pending_target(
+        &mut self,
+        subject_id: String,
+        target: Option<u64>,
+    ) {
+        self.update_pending_targets.insert(subject_id, target);
+    }
+
+    /// Last supervised target stored for a subject, if any round set
+    /// one.
+    pub fn update_pending_target(
+        &self,
+        subject_id: &str,
+    ) -> Option<Option<u64>> {
+        self.update_pending_targets.get(subject_id).copied()
     }
 
     /// Clones of the outbound messages currently held, so a test can

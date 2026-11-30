@@ -98,7 +98,12 @@ impl WitnessesRegister {
                         // immediately preceding SN.
                         let from_sn = data
                             .ownership_transitions
-                            .last()
+                            .iter()
+                            .rev()
+                            .find(|stint| {
+                                stint.outcome
+                                    == OwnershipStintOutcome::Confirmed
+                            })
                             .map_or(0, |stint| stint.exit_sn.saturating_add(1));
                         data.ownership_transitions.push(OwnershipStint {
                             owner: data.actual_owner.clone(),
@@ -140,7 +145,12 @@ impl WitnessesRegister {
                         // rejected so it never links another owner's chain.
                         let from_sn = data
                             .ownership_transitions
-                            .last()
+                            .iter()
+                            .rev()
+                            .find(|stint| {
+                                stint.outcome
+                                    == OwnershipStintOutcome::Confirmed
+                            })
                             .map_or(0, |stint| stint.exit_sn.saturating_add(1));
                         data.ownership_transitions.push(OwnershipStint {
                             owner: new_owner,
@@ -231,7 +241,12 @@ impl WitnessesRegister {
                         outcome: OwnershipStintOutcome::Confirmed,
                         from_sn: data
                             .ownership_transitions
-                            .last()
+                            .iter()
+                            .rev()
+                            .find(|stint| {
+                                stint.outcome
+                                    == OwnershipStintOutcome::Confirmed
+                            })
                             .map_or(0, |stint| stint.exit_sn.saturating_add(1)),
                         gov_lo: data.gov_version,
                         gov_hi: event.gov_version,
@@ -258,7 +273,12 @@ impl WitnessesRegister {
                         outcome: OwnershipStintOutcome::Rejected,
                         from_sn: data
                             .ownership_transitions
-                            .last()
+                            .iter()
+                            .rev()
+                            .find(|stint| {
+                                stint.outcome
+                                    == OwnershipStintOutcome::Confirmed
+                            })
                             .map_or(0, |stint| stint.exit_sn.saturating_add(1)),
                         gov_lo: new_owner_gov_version,
                         gov_hi: event.gov_version,

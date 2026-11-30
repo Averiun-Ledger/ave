@@ -551,12 +551,11 @@ impl Handler<Self> for DistriCoordinator {
                     return Ok(());
                 };
                 if pending.tries_left == 0 {
-                    #[cfg(feature = "test")]
-                    if let Some((subject_id, _)) =
-                        Self::frag_identity(&pending.frags)
-                    {
-                        Self::note_group_closed(ctx, &subject_id);
-                    }
+                    // Exhaustion closes once through the shared timeout
+                    // path below, which owns the group and timer
+                    // lifecycle. No separate close here: closing in both
+                    // places would drive the counters negative.
+                    self.frag_pending = Some(pending);
                     self.finish_with_timeout(ctx).await?;
                     return Ok(());
                 }
