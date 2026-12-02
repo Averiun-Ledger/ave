@@ -484,6 +484,9 @@ impl Node {
                         test_modes_fault:
                             std::sync::atomic::AtomicU8::new(0),
                         #[cfg(feature = "test")]
+                        test_fail_next_note_dead:
+                            std::sync::atomic::AtomicU64::new(0),
+                        #[cfg(feature = "test")]
                         frag_decode_attempts:
                             std::sync::atomic::AtomicU64::new(0),
                         #[cfg(feature = "test")]
@@ -528,6 +531,9 @@ impl Node {
                         #[cfg(feature = "test")]
                         test_modes_fault:
                             std::sync::atomic::AtomicU8::new(0),
+                        #[cfg(feature = "test")]
+                        test_fail_next_note_dead:
+                            std::sync::atomic::AtomicU64::new(0),
                         #[cfg(feature = "test")]
                         frag_decode_attempts:
                             std::sync::atomic::AtomicU64::new(0),
@@ -1293,6 +1299,9 @@ impl Actor for Node {
                         test_modes_fault:
                             std::sync::atomic::AtomicU8::new(0),
                         #[cfg(feature = "test")]
+                        test_fail_next_note_dead:
+                            std::sync::atomic::AtomicU64::new(0),
+                        #[cfg(feature = "test")]
                         frag_decode_attempts:
                             std::sync::atomic::AtomicU64::new(0),
                         #[cfg(feature = "test")]
@@ -1423,6 +1432,9 @@ impl Handler<Self> for Node {
                             test_modes_fault:
                                 std::sync::atomic::AtomicU8::new(0),
                             #[cfg(feature = "test")]
+                            test_fail_next_note_dead:
+                                std::sync::atomic::AtomicU64::new(0),
+                            #[cfg(feature = "test")]
                             frag_decode_attempts:
                                 std::sync::atomic::AtomicU64::new(0),
                             #[cfg(feature = "test")]
@@ -1478,6 +1490,9 @@ impl Handler<Self> for Node {
                             #[cfg(feature = "test")]
                             test_modes_fault:
                                 std::sync::atomic::AtomicU8::new(0),
+                            #[cfg(feature = "test")]
+                            test_fail_next_note_dead:
+                                std::sync::atomic::AtomicU64::new(0),
                             #[cfg(feature = "test")]
                             frag_decode_attempts:
                                 std::sync::atomic::AtomicU64::new(0),

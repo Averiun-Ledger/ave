@@ -62,6 +62,10 @@ pub(crate) struct PushFragStatsRegistry {
     acks: std::collections::HashMap<DigestIdentifier, u64>,
     live_groups: std::collections::HashMap<DigestIdentifier, i64>,
     live_timers: std::collections::HashMap<DigestIdentifier, i64>,
+    group_opens: std::collections::HashMap<DigestIdentifier, u64>,
+    group_closes: std::collections::HashMap<DigestIdentifier, u64>,
+    timer_arms: std::collections::HashMap<DigestIdentifier, u64>,
+    timer_gones: std::collections::HashMap<DigestIdentifier, u64>,
 }
 
 #[cfg(feature = "test")]
@@ -94,30 +98,48 @@ impl PushFragStatsRegistry {
 
     pub(crate) fn note_group_open(&mut self, subject_id: &DigestIdentifier) {
         *self.live_groups.entry(subject_id.clone()).or_default() += 1;
+        *self.group_opens.entry(subject_id.clone()).or_default() += 1;
     }
 
     pub(crate) fn note_group_closed(&mut self, subject_id: &DigestIdentifier) {
         *self.live_groups.entry(subject_id.clone()).or_default() -= 1;
+        *self.group_closes.entry(subject_id.clone()).or_default() += 1;
     }
 
     pub(crate) fn note_timer_armed(&mut self, subject_id: &DigestIdentifier) {
         *self.live_timers.entry(subject_id.clone()).or_default() += 1;
+        *self.timer_arms.entry(subject_id.clone()).or_default() += 1;
     }
 
     pub(crate) fn note_timer_gone(&mut self, subject_id: &DigestIdentifier) {
         *self.live_timers.entry(subject_id.clone()).or_default() -= 1;
+        *self.timer_gones.entry(subject_id.clone()).or_default() += 1;
     }
 
     pub(crate) fn snapshot(
         &self,
         subject_id: &DigestIdentifier,
-    ) -> (u64, Vec<DigestIdentifier>, u64, i64, i64) {
+    ) -> (
+        u64,
+        Vec<DigestIdentifier>,
+        u64,
+        i64,
+        i64,
+        u64,
+        u64,
+        u64,
+        u64,
+    ) {
         (
             self.initial_failures.get(subject_id).copied().unwrap_or(0),
             self.resends.get(subject_id).cloned().unwrap_or_default(),
             self.acks.get(subject_id).copied().unwrap_or(0),
             self.live_groups.get(subject_id).copied().unwrap_or(0),
             self.live_timers.get(subject_id).copied().unwrap_or(0),
+            self.group_opens.get(subject_id).copied().unwrap_or(0),
+            self.group_closes.get(subject_id).copied().unwrap_or(0),
+            self.timer_arms.get(subject_id).copied().unwrap_or(0),
+            self.timer_gones.get(subject_id).copied().unwrap_or(0),
         )
     }
 }

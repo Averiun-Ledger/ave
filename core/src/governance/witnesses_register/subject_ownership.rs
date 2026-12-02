@@ -96,15 +96,10 @@ impl WitnessesRegister {
                         // commit between Transfer and Confirm while a new
                         // owner is pending, so the transfer is the
                         // immediately preceding SN.
-                        let from_sn = data
-                            .ownership_transitions
-                            .iter()
-                            .rev()
-                            .find(|stint| {
-                                stint.outcome
-                                    == OwnershipStintOutcome::Confirmed
-                            })
-                            .map_or(0, |stint| stint.exit_sn.saturating_add(1));
+                        let from_sn = super::next_from_sn(
+                            &data.ownership_transitions,
+                            |_| {},
+                        );
                         data.ownership_transitions.push(OwnershipStint {
                             owner: data.actual_owner.clone(),
                             incoming_transfer_sn: event.sn.saturating_sub(1),
@@ -143,15 +138,10 @@ impl WitnessesRegister {
                         // Mirrors the live path: the rejected proposal is
                         // logged so the rejected node can copy, marked as
                         // rejected so it never links another owner's chain.
-                        let from_sn = data
-                            .ownership_transitions
-                            .iter()
-                            .rev()
-                            .find(|stint| {
-                                stint.outcome
-                                    == OwnershipStintOutcome::Confirmed
-                            })
-                            .map_or(0, |stint| stint.exit_sn.saturating_add(1));
+                        let from_sn = super::next_from_sn(
+                            &data.ownership_transitions,
+                            |_| {},
+                        );
                         data.ownership_transitions.push(OwnershipStint {
                             owner: new_owner,
                             incoming_transfer_sn: event.sn.saturating_sub(1),
@@ -239,15 +229,10 @@ impl WitnessesRegister {
                         incoming_transfer_sn: event.sn.saturating_sub(1),
                         exit_sn: event.sn,
                         outcome: OwnershipStintOutcome::Confirmed,
-                        from_sn: data
-                            .ownership_transitions
-                            .iter()
-                            .rev()
-                            .find(|stint| {
-                                stint.outcome
-                                    == OwnershipStintOutcome::Confirmed
-                            })
-                            .map_or(0, |stint| stint.exit_sn.saturating_add(1)),
+                        from_sn: super::next_from_sn(
+                            &data.ownership_transitions,
+                            |_| {},
+                        ),
                         gov_lo: data.gov_version,
                         gov_hi: event.gov_version,
                     });
@@ -271,15 +256,10 @@ impl WitnessesRegister {
                         incoming_transfer_sn: event.sn.saturating_sub(1),
                         exit_sn: event.sn,
                         outcome: OwnershipStintOutcome::Rejected,
-                        from_sn: data
-                            .ownership_transitions
-                            .iter()
-                            .rev()
-                            .find(|stint| {
-                                stint.outcome
-                                    == OwnershipStintOutcome::Confirmed
-                            })
-                            .map_or(0, |stint| stint.exit_sn.saturating_add(1)),
+                        from_sn: super::next_from_sn(
+                            &data.ownership_transitions,
+                            |_| {},
+                        ),
                         gov_lo: new_owner_gov_version,
                         gov_hi: event.gov_version,
                     });

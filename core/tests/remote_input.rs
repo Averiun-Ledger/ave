@@ -4864,7 +4864,7 @@ async fn remote_out_of_order_push_does_not_shield_rollback() {
         r.test_witnesses_ownership(&governance_id, subject_id.clone())
             .await
             .unwrap(),
-        (None, None, vec![], 0),
+        (None, None, vec![], vec![]),
         "purged copies leave no ownership behind"
     );
     assert!(
@@ -11336,6 +11336,1520 @@ async fn remote_tracker_resolve_fault_releases_lease() {
     drop(rita_dirs);
 }
 
+/// Concurrent aux hash reads own independent barriers: two
+/// `verify_before_sn` executions (global and per-subject workers)
+/// park identified by (subject, transfer hash, worker), a direct
+/// ledger apply lands the genuine variant while both stay parked,
+/// and on release each judges the divergent hint against the winner:
+/// zero ACKs, ledger exclusively genuine, no proof and no leases.
+/// The transfer evaluation must open passage (creator rights), so a
+/// forged hint with a valid signature reaches the barrier; the
+/// recheck after release denies it by hash, never by SN alone.
+#[test(tokio::test)]
+async fn remote_concurrent_verify_hash_reads_have_independent_leases() {
+    async fn poll_sn(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+        want: u64,
+    ) {
+        let mut last = String::new();
+        for _ in 0..300 {
+            match api.get_subject_state(subject_id.clone()).await {
+                Ok(state) if state.sn == want => return,
+                Ok(state) => last = format!("sn {}", state.sn),
+                Err(e) => last = format!("error {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timeout waiting for sn {want}, last={last}");
+    }
+    async fn poll_ledger_sn(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+        want: u64,
+    ) {
+        let mut last = String::new();
+        for _ in 0..300 {
+            match api.test_get_tracker_ledger(subject_id.clone(), want).await {
+                Ok(ledger) => {
+                    let tip = ledger.iter().map(|e| e.sn).max().unwrap_or(0);
+                    if tip == want {
+                        return;
+                    }
+                    last = format!("tip {tip}");
+                }
+                Err(e) => last = format!("error {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timeout waiting for ledger tip {want}, last={last}");
+    }
+    async fn inject_push_to(
+        api: &ave_core::Api,
+        from: &PublicKey,
+        ledger: Ledger,
+        receiver_actor: String,
+    ) {
+        let receiver = PublicKey::from_str(api.public_key()).expect("node key");
+        api.test_inject_inbound(
+            NetworkMessage::new(
+                ComunicateInfo {
+                    request_id: String::new(),
+                    version: 0,
+                    receiver,
+                    receiver_actor,
+                },
+                ActorMessage::DistributionLastEventReq {
+                    ledger: Box::new(ledger),
+                },
+            ),
+            from,
+        )
+        .await
+        .unwrap();
+    }
+    async fn held_acks(api: &ave_core::Api) -> Vec<DigestIdentifier> {
+        api.test_held_outbound()
+            .await
+            .expect("held outbound must be readable")
+            .into_iter()
+            .filter_map(|m| match m.message {
+                ActorMessage::DistributionLastEventRes { event_hash } => {
+                    Some(event_hash)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    let (mut nodes, dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let alice_keys = nodes[1].keys.clone();
+    let boot_addr = nodes[0].listen_address.clone();
+    let boot_peer = nodes[0].api.peer_id().to_string();
+    let rita_signer = Ed25519Signer::generate().unwrap();
+    let rita_key = PublicKey::new(
+        ave_common::identity::keys::DSAlgorithm::Ed25519,
+        rita_signer.public_key_bytes(),
+    )
+    .unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&alice]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [
+                {"name": "Alice", "key": alice.public_key()},
+                {"name": "Rita", "key": rita_key.to_string()},
+            ]},
+            "schemas": {"add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0},
+            }]},
+            "roles": {
+                "governance": {"add": {"witness": ["Alice"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [
+                            {"name": "Owner", "namespace": []},
+                            {"name": "Rita", "namespace": []},
+                        ],
+                        "creator": [
+                            {
+                                "name": "Alice",
+                                "namespace": [],
+                                "quantity": "infinity",
+                            },
+                        ],
+                        "issuer": [{"name": "Alice", "namespace": []}],
+                    },
+                }],
+            },
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    alice.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&alice, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let rita_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut rita_node, rita_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Addressable,
+        listen_address: format!("/memory/{rita_port}"),
+        peers: vec![RoutingNode {
+            peer_id: boot_peer.clone(),
+            address: vec![boot_addr.clone()],
+        }],
+        always_accept: true,
+        keys: Some(ave_common::identity::keys::KeyPair::Ed25519(rita_signer)),
+        ..Default::default()
+    })
+    .await;
+    let rita = rita_node.api.clone();
+    node_running(&rita).await.unwrap();
+    rita.authorize_governance(
+        governance_id.clone(),
+        ave_core::auth::AuthWitness::One(
+            PublicKey::from_str(owner.public_key()).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    rita.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&rita, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let alice_key = PublicKey::from_str(alice.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLedgerRes,
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        alice
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(
+                    PublicKey::from_str(rita.public_key()).expect("node key"),
+                ),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    // Hold Rita's ACKs so the test counts exactly what each injected
+    // push would have sent.
+    rita.test_install_fault(FaultRule {
+        direction: FaultDirection::Outbound,
+        message: FaultMessage::DistributionLastEventRes,
+        peer: Some(alice_key.clone()),
+        remaining: None,
+        action: FaultAction::Hold,
+    })
+    .await
+    .unwrap();
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    for data in [1u64, 2] {
+        emit_fact(
+            &alice,
+            subject_id.clone(),
+            json!({"ModOne": {"data": data}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    emit_transfer(&alice, subject_id.clone(), rita_key.clone(), true)
+        .await
+        .unwrap();
+    let history = alice
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap();
+    let hfind = |sn: u64| {
+        history
+            .iter()
+            .find(|event| event.sn == sn)
+            .expect("history")
+            .clone()
+    };
+    let transfer_a = hfind(3);
+    let fact2 = hfind(2);
+    let hash_a = transfer_a.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    assert!(
+        !transfer_a.protocols.is_success(),
+        "premise: without a creator grant the genuine hint skips verify, so only the forged hint reaches the barrier"
+    );
+    let fact_ok = match &fact2.protocols {
+        Protocols::TrackerFactFull { evaluation, .. } => {
+            evaluation.evaluator_response_ok().expect("ok")
+        }
+        _ => panic!("full fact"),
+    };
+    let transfer_b = forge_ok_evaluation(&transfer_a, fact_ok, &alice_keys);
+    let hash_b = transfer_b.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    assert_ne!(
+        hash_b, hash_a,
+        "the divergent variant must differ by bytes, not by SN"
+    );
+    inject_ledger_batch(
+        &rita,
+        &alice_key,
+        vec![hfind(0), hfind(1), fact2.clone()],
+        None,
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 2).await;
+    let global_path = "/user/node/distributor".to_owned();
+    let sub_path = format!("/user/node/distributor_{subject_id}");
+    rita.test_ensure_distributor(subject_id.clone())
+        .await
+        .unwrap();
+    // Park the divergent hint on both workers, each identified by its
+    // own hash and worker: the genuine winner can never satisfy either
+    // barrier by mistake.
+    rita.test_pause_verify_before_sn_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &global_path,
+        true,
+    )
+    .await
+    .unwrap();
+    rita.test_pause_verify_before_sn_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
+    // No aux barrier is armed: after the release both readers must
+    // take the already-covered shortcut (no rebuild), so an aux
+    // hold here would prove a wrong path, not the claimed one.
+    inject_push_to(&rita, &alice_key, transfer_b.clone(), global_path.clone())
+        .await;
+    inject_push_to(&rita, &alice_key, transfer_b.clone(), sub_path.clone())
+        .await;
+    let mut holds = Vec::new();
+    for _ in 0..100 {
+        holds = rita
+            .test_verify_before_sn_holds()
+            .await
+            .expect("holds must be readable");
+        let here: Vec<_> = holds
+            .iter()
+            .filter(|(subject, hash, _, _)| {
+                subject == &subject_id.to_string()
+                    && hash == &hash_b.to_string()
+            })
+            .collect();
+        if here.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let here: Vec<_> = holds
+        .iter()
+        .filter(|(subject, hash, _, _)| {
+            subject == &subject_id.to_string() && hash == &hash_b.to_string()
+        })
+        .collect();
+    assert_eq!(
+        here.len(),
+        2,
+        "both aux readers must park on the divergent hint, got {holds:?}"
+    );
+    let workers: std::collections::BTreeSet<_> = here
+        .iter()
+        .map(|(_, _, worker, _)| worker.clone())
+        .collect();
+    assert_eq!(
+        workers.len(),
+        2,
+        "holds must come from both workers, got {holds:?}"
+    );
+    assert_ne!(
+        here[0].3, here[1].3,
+        "holds must carry distinct sequences, got {holds:?}"
+    );
+    // Nothing holds a lease yet: the barrier precedes every Up, so a
+    // non-empty requester here would prove a fixture leak.
+    assert!(
+        rita.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "no lease may exist before the tip read"
+    );
+    // Land the genuine variant directly while both readers stay
+    // parked: no third worker is involved and nothing is written
+    // straight to the database.
+    rita.test_apply_ledger_direct(subject_id.clone(), vec![transfer_a.clone()])
+        .await
+        .unwrap();
+    poll_ledger_sn(&rita, &subject_id, 3).await;
+    let stored = rita
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.sn == 3)
+        .expect("SN3")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored, hash_a, "the genuine transfer must win");
+    // Arm the verifier recheck barrier: after the pre-update release
+    // both readers must judge the winner by hash equality through
+    // identified leases, never by SN alone.
+    rita.test_pause_local_hash_after_acquire(true)
+        .await
+        .unwrap();
+    // Staggered release: free the global reader first while the
+    // per-subject one stays parked pre-update. A shared fixed requester
+    // would stop the tracker here instead of holding two leases.
+    rita.test_pause_verify_before_sn_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &global_path,
+        false,
+    )
+    .await
+    .unwrap();
+    let lease_prefix = format!("verify_before_sn_check:{subject_id}:");
+    let mut one_lease = Vec::new();
+    for _ in 0..100 {
+        let current = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        let found: Vec<_> = current
+            .iter()
+            .filter(|r| r.starts_with(&lease_prefix))
+            .cloned()
+            .collect();
+        if found.len() == 1 {
+            one_lease = found;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        one_lease.len(),
+        1,
+        "the released global reader must hold one identified lease, got {one_lease:?}"
+    );
+    assert!(
+        rita.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .iter()
+            .all(|r| !r.starts_with("stale_push_check:")),
+        "no stale-push lease may appear in the aux race"
+    );
+    assert_eq!(
+        rita.test_get_tracker_ledger(subject_id.clone(), 3)
+            .await
+            .expect("tracker must answer while the second read is parked")
+            .len(),
+        4,
+        "the reloaded prefix plus winner must be intact"
+    );
+    // Release the second reader and expect two distinct identified
+    // leases, one per worker, with no fixed literal and no third aux.
+    rita.test_pause_verify_before_sn_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut two_leases = Vec::new();
+    for _ in 0..100 {
+        let current = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        let found: Vec<_> = current
+            .iter()
+            .filter(|r| r.starts_with(&lease_prefix))
+            .cloned()
+            .collect();
+        if found.len() == 2 {
+            two_leases = found;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        two_leases.len(),
+        2,
+        "both aux readers must hold identified leases, got {two_leases:?}"
+    );
+    assert_ne!(
+        two_leases[0], two_leases[1],
+        "leases must differ per read, got {two_leases:?}"
+    );
+    assert!(
+        rita.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .iter()
+            .all(|r| !r.starts_with("stale_push_check:")),
+        "no stale-push lease may appear in the aux race"
+    );
+    assert!(
+        !rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .iter()
+            .any(|r| r == "verify_before_sn_check"),
+        "the legacy fixed literal must never appear"
+    );
+    rita.test_pause_local_hash_after_acquire(false)
+        .await
+        .unwrap();
+    // No rebuild happens: the already-covered shortcut needs no
+    // reload, so an aux hold here would prove a wrong path. The
+    // shortcut itself is the verdict under test.
+    for _ in 0..10 {
+        assert!(
+            rita.test_aux_ledger_holds()
+                .await
+                .expect("aux holds must be readable")
+                .iter()
+                .all(|(subject, _, _)| subject != &subject_id.to_string()),
+            "no rebuild may run for the covered hint"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut last_requesters = vec![String::from("pending")];
+    for _ in 0..100 {
+        last_requesters = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        if last_requesters.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        last_requesters.is_empty(),
+        "no lease may survive the aux race, got {last_requesters:?}"
+    );
+    for _ in 0..10 {
+        assert!(
+            !held_acks(&rita).await.contains(&hash_b),
+            "the divergent variant must never be ACKed"
+        );
+        let stored_now = rita
+            .test_get_tracker_ledger(subject_id.clone(), 3)
+            .await
+            .expect("ledger must stay readable")
+            .iter()
+            .find(|e| e.sn == 3)
+            .expect("SN3")
+            .ledger_hash(HashAlgorithm::Blake3)
+            .expect("hash");
+        assert_eq!(stored_now, hash_a, "the ledger must stay genuine");
+        assert!(
+            rita.test_get_verified_transfer_sn(
+                &governance_id,
+                subject_id.clone()
+            )
+            .await
+            .expect("proof read must not fail")
+            .is_none(),
+            "the divergent variant must record no proof"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    node_running(&rita).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    rita_node.token.cancel();
+    join_all(
+        nodes
+            .iter_mut()
+            .flat_map(|node| node.handler.iter_mut())
+            .chain(rita_node.handler.iter_mut()),
+    )
+    .await;
+    drop(nodes);
+    drop(dirs);
+    drop(rita_node);
+    drop(rita_dirs);
+}
+
+/// Concurrent aux ledger reloads own independent leases: two
+/// `load_local_ledger` executions (global and per-subject workers)
+/// park with distinct `aux-evidence:{subject}:{nonce}` requesters, a
+/// staggered release never stops the other reader's tracker, and
+/// both reads return the genuine prefix instead of `Missing`.
+/// Covers the tracker initially stopped and, with an independent
+/// baseline lease, the tracker initially alive.
+#[test(tokio::test)]
+async fn remote_concurrent_aux_ledger_reads_have_independent_leases() {
+    /// Polls until Rita applies `want` for `subject_id`, failing with
+    /// the last observed state instead of hiding read errors.
+    async fn poll_sn(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+        want: u64,
+    ) {
+        let mut last = String::new();
+        for _ in 0..300 {
+            match api.get_subject_state(subject_id.clone()).await {
+                Ok(state) if state.sn == want => return,
+                Ok(state) => last = format!("sn {}", state.sn),
+                Err(e) => last = format!("error {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timeout waiting for sn {want}, last={last}");
+    }
+    /// Polls until no live requesters remain for `subject_id`.
+    async fn poll_no_requesters(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+    ) {
+        let mut last = Vec::new();
+        for _ in 0..100 {
+            last = api
+                .test_list_requesters(subject_id.clone())
+                .await
+                .expect("requesters must be readable");
+            if last.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("requesters never drained, last={last:?}");
+    }
+    /// The aux-evidence requesters currently held, in key order.
+    /// Collects every `aux-evidence` lease including the legacy
+    /// fixed literal, so a mutant reusing one entry fails on the
+    /// identity assertions instead of on an empty poll.
+    async fn aux_requesters(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+    ) -> Vec<String> {
+        api.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .into_iter()
+            .filter(|r| r.starts_with("aux-evidence"))
+            .collect()
+    }
+    /// Delivers a hinted batch to one distributor worker path: the
+    /// transfer hint drives the aux reload through the batch path,
+    /// which is the only one reaching `load_local_ledger`.
+    async fn inject_push_to(
+        api: &ave_core::Api,
+        from: &PublicKey,
+        ledger: Vec<Ledger>,
+        hint: &Ledger,
+        receiver_actor: String,
+    ) {
+        let receiver = PublicKey::from_str(api.public_key()).expect("node key");
+        api.test_inject_inbound(
+            NetworkMessage::new(
+                ComunicateInfo {
+                    request_id: String::new(),
+                    version: 0,
+                    receiver,
+                    receiver_actor,
+                },
+                ActorMessage::DistributionLedgerRes {
+                    ledger,
+                    is_all: true,
+                    transfer_event: Some(Box::new(hint.clone())),
+                    expected_governance_id: None,
+                },
+            ),
+            from,
+        )
+        .await
+        .unwrap();
+    }
+    let (mut nodes, dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let boot_addr = nodes[0].listen_address.clone();
+    let boot_peer = nodes[0].api.peer_id().to_string();
+    let rita_signer = Ed25519Signer::generate().unwrap();
+    let rita_key = PublicKey::new(
+        ave_common::identity::keys::DSAlgorithm::Ed25519,
+        rita_signer.public_key_bytes(),
+    )
+    .unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&alice]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [
+                {"name": "Alice", "key": alice.public_key()},
+                {"name": "Rita", "key": rita_key.to_string()},
+            ]},
+            "schemas": {"add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0},
+            }]},
+            "roles": {
+                "governance": {"add": {"witness": ["Alice"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [
+                            {"name": "Owner", "namespace": []},
+                            {"name": "Rita", "namespace": []},
+                        ],
+                        "creator": [
+                            {
+                                "name": "Alice",
+                                "namespace": [],
+                                "quantity": "infinity",
+                            },
+                            {
+                                "name": "Rita",
+                                "namespace": [],
+                                "quantity": "infinity",
+                            },
+                        ],
+                        "issuer": [{"name": "Alice", "namespace": []}],
+                    },
+                }],
+            },
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    alice.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&alice, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let rita_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut rita_node, rita_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Addressable,
+        listen_address: format!("/memory/{rita_port}"),
+        peers: vec![RoutingNode {
+            peer_id: boot_peer.clone(),
+            address: vec![boot_addr.clone()],
+        }],
+        always_accept: true,
+        keys: Some(ave_common::identity::keys::KeyPair::Ed25519(rita_signer)),
+        ..Default::default()
+    })
+    .await;
+    let rita = rita_node.api.clone();
+    node_running(&rita).await.unwrap();
+    rita.authorize_governance(
+        governance_id.clone(),
+        ave_core::auth::AuthWitness::One(
+            PublicKey::from_str(owner.public_key()).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    rita.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&rita, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let alice_key = PublicKey::from_str(alice.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLedgerRes,
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        alice
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(
+                    PublicKey::from_str(rita.public_key()).expect("node key"),
+                ),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    for data in [1u64, 2] {
+        emit_fact(
+            &alice,
+            subject_id.clone(),
+            json!({"ModOne": {"data": data}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    emit_transfer(&alice, subject_id.clone(), rita_key.clone(), true)
+        .await
+        .unwrap();
+    let history = alice
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap();
+    let hfind = |sn: u64| {
+        history
+            .iter()
+            .find(|event| event.sn == sn)
+            .expect("history")
+            .clone()
+    };
+    let transfer_a = hfind(3);
+    let hash_a = transfer_a.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    assert!(
+        transfer_a.protocols.is_success(),
+        "premise: the transfer to Rita must succeed so its aux opens passage"
+    );
+    // Genuine prefix without the transfer: both workers rebuild it
+    // from the store once their cursors are evicted.
+    inject_ledger_batch(
+        &rita,
+        &alice_key,
+        vec![hfind(0), hfind(1), hfind(2)],
+        None,
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 2).await;
+    let sub_path = format!("/user/node/distributor_{subject_id}");
+    let global_path = "/user/node/distributor".to_owned();
+    rita.test_ensure_distributor(subject_id.clone())
+        .await
+        .unwrap();
+    // Phase 1 premise: tracker initially stopped, no baseline.
+    poll_no_requesters(&rita, &subject_id).await;
+    // Force a full rebuild on both workers for the transfer hint.
+    rita.test_evict_verify_cursor_on(&global_path, subject_id.clone())
+        .await
+        .unwrap();
+    rita.test_evict_verify_cursor_on(&sub_path, subject_id.clone())
+        .await
+        .unwrap();
+    rita.test_pause_aux_ledger_global(true).await.unwrap();
+    rita.test_pause_aux_ledger_subject(true).await.unwrap();
+    inject_push_to(
+        &rita,
+        &alice_key,
+        vec![transfer_a.clone()],
+        &transfer_a,
+        global_path.clone(),
+    )
+    .await;
+    inject_push_to(
+        &rita,
+        &alice_key,
+        vec![transfer_a.clone()],
+        &transfer_a,
+        sub_path.clone(),
+    )
+    .await;
+    // Both readers must reach `load_local_ledger` with their own hold.
+    let mut holds = Vec::new();
+    for _ in 0..100 {
+        holds = rita
+            .test_aux_ledger_holds()
+            .await
+            .expect("aux holds must be readable");
+        let here: Vec<_> = holds
+            .iter()
+            .filter(|(subject, _, _)| subject == &subject_id.to_string())
+            .collect();
+        if here.len() >= 2
+            && here.iter().any(|(_, w, _)| w == &global_path)
+            && here.iter().any(|(_, w, _)| w == &sub_path)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let here: Vec<_> = holds
+        .iter()
+        .filter(|(subject, _, _)| subject == &subject_id.to_string())
+        .collect();
+    assert!(
+        here.len() == 2
+            && here.iter().any(|(_, w, _)| w == &global_path)
+            && here.iter().any(|(_, w, _)| w == &sub_path),
+        "both workers must park in load_local_ledger, got {holds:?}"
+    );
+    assert_ne!(here[0].2, here[1].2, "holds need distinct sequences");
+    // Exactly two aux requesters, unique per execution: never the
+    // legacy shared literal and never a third entry.
+    let mut aux = aux_requesters(&rita, &subject_id).await;
+    let mut last_aux = aux.clone();
+    for _ in 0..100 {
+        aux = aux_requesters(&rita, &subject_id).await;
+        last_aux = aux.clone();
+        if aux.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let prefix = format!("aux-evidence:{subject_id}:");
+    assert_eq!(
+        last_aux.len(),
+        2,
+        "two concurrent aux reads need two leases, got {last_aux:?}"
+    );
+    assert!(
+        last_aux.iter().all(|r| r.starts_with(&prefix)),
+        "unexpected aux requesters: {last_aux:?}"
+    );
+    assert_ne!(last_aux[0], last_aux[1], "leases must differ: {last_aux:?}");
+    assert!(
+        !rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .iter()
+            .any(|r| r == "aux-evidence"),
+        "the legacy shared literal must be gone"
+    );
+    // Staggered release: freeing only the global reader must keep the
+    // per-subject one parked with a live tracker behind it.
+    let subject_aux = last_aux
+        .iter()
+        .find(|r| {
+            // Both aux ids share the prefix; tell them apart after the
+            // global release by re-reading the list.
+            r.starts_with(&prefix)
+        })
+        .expect("subject aux")
+        .clone();
+    rita.test_pause_aux_ledger_global(false).await.unwrap();
+    let mut still_parked = false;
+    for _ in 0..100 {
+        let current = aux_requesters(&rita, &subject_id).await;
+        if current.len() == 1 && current[0].starts_with(&prefix) {
+            still_parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        still_parked,
+        "the per-subject read must survive the global release"
+    );
+    let _ = subject_aux;
+    let probe = rita
+        .test_get_tracker_ledger(subject_id.clone(), 2)
+        .await
+        .expect("tracker must answer while the second read is parked");
+    assert_eq!(probe.len(), 3, "the reloaded prefix must be intact");
+    // Free the second reader: both genuine reads complete the copy.
+    rita.test_pause_aux_ledger_subject(false).await.unwrap();
+    for _ in 0..100 {
+        if aux_requesters(&rita, &subject_id).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        aux_requesters(&rita, &subject_id).await.is_empty(),
+        "no aux lease may survive the reads"
+    );
+    poll_sn(&rita, &subject_id, 3).await;
+    let stored = rita
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.sn == 3)
+        .expect("SN3")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored, hash_a, "the genuine transfer must win");
+    assert!(
+        rita.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "no lease may linger after phase 1"
+    );
+    // Convergence of the stopped-tracker race: the genuine delivery
+    // completes the copy with the expected ledger, no wrong proof,
+    // nothing deferred and no lingering lease.
+    assert!(
+        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
+            .await
+            .expect("proof read must not fail")
+            .is_none_or(|(sn, _)| sn == 3),
+        "no incorrect proof may be recorded"
+    );
+    assert_eq!(
+        rita.test_deferred_stats().await.unwrap(),
+        (0, 0, 0),
+        "a completed copy holds nothing back"
+    );
+    node_running(&rita).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    rita_node.token.cancel();
+    join_all(
+        nodes
+            .iter_mut()
+            .flat_map(|node| node.handler.iter_mut())
+            .chain(rita_node.handler.iter_mut()),
+    )
+    .await;
+    drop(nodes);
+    drop(dirs);
+    drop(rita_node);
+    drop(rita_dirs);
+}
+
+/// Same concurrent aux race with the tracker initially alive: an
+/// independent baseline serving lease keeps the tracker up while two
+/// new `load_local_ledger` executions park. Only the baseline may
+/// remain afterwards; freeing it must drain everything to zero.
+#[test(tokio::test)]
+async fn remote_concurrent_aux_ledger_reads_keep_live_tracker_up() {
+    /// Polls until Rita applies `want` for `subject_id`, failing with
+    /// the last observed state instead of hiding read errors.
+    async fn poll_sn(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+        want: u64,
+    ) {
+        let mut last = String::new();
+        for _ in 0..300 {
+            match api.get_subject_state(subject_id.clone()).await {
+                Ok(state) if state.sn == want => return,
+                Ok(state) => last = format!("sn {}", state.sn),
+                Err(e) => last = format!("error {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timeout waiting for sn {want}, last={last}");
+    }
+    /// The aux-evidence requesters currently held, in key order.
+    /// Collects every `aux-evidence` lease including the legacy
+    /// fixed literal, so a mutant reusing one entry fails on the
+    /// identity assertions instead of on an empty poll.
+    async fn aux_requesters(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+    ) -> Vec<String> {
+        api.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .into_iter()
+            .filter(|r| r.starts_with("aux-evidence"))
+            .collect()
+    }
+    /// Polls until no live requesters remain for `subject_id`.
+    async fn poll_no_requesters(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+    ) {
+        let mut last = Vec::new();
+        for _ in 0..100 {
+            last = api
+                .test_list_requesters(subject_id.clone())
+                .await
+                .expect("requesters must be readable");
+            if last.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("requesters never drained, last={last:?}");
+    }
+    async fn inject_hint_to(
+        api: &ave_core::Api,
+        from: &PublicKey,
+        ledger: Vec<Ledger>,
+        hint: &Ledger,
+        is_all: bool,
+        receiver_actor: String,
+    ) {
+        let receiver = PublicKey::from_str(api.public_key()).expect("node key");
+        api.test_inject_inbound(
+            NetworkMessage::new(
+                ComunicateInfo {
+                    request_id: String::new(),
+                    version: 0,
+                    receiver,
+                    receiver_actor,
+                },
+                ActorMessage::DistributionLedgerRes {
+                    ledger,
+                    is_all,
+                    transfer_event: Some(Box::new(hint.clone())),
+                    expected_governance_id: None,
+                },
+            ),
+            from,
+        )
+        .await
+        .unwrap();
+    }
+    let (mut nodes, dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let boot_addr = nodes[0].listen_address.clone();
+    let boot_peer = nodes[0].api.peer_id().to_string();
+    let rita_signer = Ed25519Signer::generate().unwrap();
+    let rita_key = PublicKey::new(
+        ave_common::identity::keys::DSAlgorithm::Ed25519,
+        rita_signer.public_key_bytes(),
+    )
+    .unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&alice]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [
+                {"name": "Alice", "key": alice.public_key()},
+                {"name": "Rita", "key": rita_key.to_string()},
+            ]},
+            "schemas": {"add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0},
+            }]},
+            "roles": {
+                "governance": {"add": {"witness": ["Alice"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [
+                            {"name": "Owner", "namespace": []},
+                            {"name": "Rita", "namespace": []},
+                        ],
+                        "creator": [
+                            {
+                                "name": "Alice",
+                                "namespace": [],
+                                "quantity": "infinity",
+                            },
+                            {
+                                "name": "Rita",
+                                "namespace": [],
+                                "quantity": "infinity",
+                            },
+                        ],
+                        "issuer": [{"name": "Alice", "namespace": []}],
+                    },
+                }],
+            },
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    alice.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&alice, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let rita_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut rita_node, rita_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Addressable,
+        listen_address: format!("/memory/{rita_port}"),
+        peers: vec![RoutingNode {
+            peer_id: boot_peer.clone(),
+            address: vec![boot_addr.clone()],
+        }],
+        always_accept: true,
+        keys: Some(ave_common::identity::keys::KeyPair::Ed25519(rita_signer)),
+        ..Default::default()
+    })
+    .await;
+    let rita = rita_node.api.clone();
+    node_running(&rita).await.unwrap();
+    rita.authorize_governance(
+        governance_id.clone(),
+        ave_core::auth::AuthWitness::One(
+            PublicKey::from_str(owner.public_key()).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    rita.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&rita, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let alice_key = PublicKey::from_str(alice.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLedgerRes,
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        alice
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(
+                    PublicKey::from_str(rita.public_key()).expect("node key"),
+                ),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    for data in [1u64, 2] {
+        emit_fact(
+            &alice,
+            subject_id.clone(),
+            json!({"ModOne": {"data": data}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    emit_transfer(&alice, subject_id.clone(), rita_key.clone(), true)
+        .await
+        .unwrap();
+    let history = alice
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap();
+    let hfind = |sn: u64| {
+        history
+            .iter()
+            .find(|event| event.sn == sn)
+            .expect("history")
+            .clone()
+    };
+    let transfer_a = hfind(3);
+    let hash_a = transfer_a.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    assert!(
+        transfer_a.protocols.is_success(),
+        "premise: the transfer to Rita must succeed so its aux opens passage"
+    );
+    inject_ledger_batch(
+        &rita,
+        &alice_key,
+        vec![hfind(0), hfind(1), hfind(2)],
+        None,
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 2).await;
+    let sub_path = format!("/user/node/distributor_{subject_id}");
+    let global_path = "/user/node/distributor".to_owned();
+    let prefix = format!("aux-evidence:{subject_id}:");
+    rita.test_ensure_distributor(subject_id.clone())
+        .await
+        .unwrap();
+    // Phase 2 premise: tracker alive behind an independent baseline
+    // serving read. Its id is known and filtered below.
+    rita.test_pause_get_ledger_up(true).await.unwrap();
+    let rita_key = PublicKey::from_str(rita.public_key()).expect("node key");
+    rita.test_inject_inbound(
+        NetworkMessage::new(
+            ComunicateInfo {
+                request_id: String::new(),
+                version: 0,
+                receiver: rita_key.clone(),
+                receiver_actor: global_path.clone(),
+            },
+            ActorMessage::DistributionLedgerReq {
+                actual_sn: None,
+                target_sn: Some(2),
+                subject_id: subject_id.clone(),
+                already_verified_transfer_sn: None,
+                expected_governance_id: Some(governance_id.clone()),
+            },
+        ),
+        &alice_key,
+    )
+    .await
+    .unwrap();
+    let mut baseline = String::new();
+    for _ in 0..100 {
+        let current = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        let serving: Vec<_> = current
+            .iter()
+            .filter(|r| r.starts_with("send_distribution:"))
+            .collect();
+        if serving.len() == 1 {
+            baseline = serving[0].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        baseline.starts_with("send_distribution:"),
+        "baseline serving lease must park, got {baseline:?}"
+    );
+    // Only the per-subject worker takes hinted batches here: the
+    // baseline serving read parks the global worker, and parking a
+    // second barrier on it would stall its mailbox instead of
+    // proving anything. The stopped test already pins both workers.
+    // First aux read: the genuine batch rebuilds the prefix and
+    // applies it, proving the read itself instead of timing out
+    // behind the baseline.
+    rita.test_pause_aux_ledger_subject(true).await.unwrap();
+    inject_hint_to(
+        &rita,
+        &alice_key,
+        vec![transfer_a.clone()],
+        &transfer_a,
+        true,
+        sub_path.clone(),
+    )
+    .await;
+    let mut holds1 = Vec::new();
+    for _ in 0..100 {
+        holds1 = rita
+            .test_aux_ledger_holds()
+            .await
+            .expect("holds must be readable");
+        if !holds1.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        holds1.len(),
+        1,
+        "the first aux read must park exactly once, got {holds1:?}"
+    );
+    let aux1 = aux_requesters(&rita, &subject_id).await;
+    assert_eq!(aux1.len(), 1, "one new aux lease, got {aux1:?}");
+    assert!(
+        aux1[0].starts_with(&prefix) && aux1[0] != baseline,
+        "the first aux id must differ from the baseline: {aux1:?} vs {baseline:?}"
+    );
+    assert!(
+        rita.test_get_tracker_ledger(subject_id.clone(), 2)
+            .await
+            .expect("tracker must answer while the first read is parked")
+            .len()
+            == 3,
+        "the reloaded prefix must be intact"
+    );
+    rita.test_pause_aux_ledger_subject(false).await.unwrap();
+    for _ in 0..100 {
+        if aux_requesters(&rita, &subject_id).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        aux_requesters(&rita, &subject_id).await.is_empty(),
+        "no aux lease may survive the first read"
+    );
+    assert_eq!(
+        rita.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable"),
+        vec![baseline.clone()],
+        "only the baseline may remain after the first read"
+    );
+    poll_sn(&rita, &subject_id, 3).await;
+    let stored_a = rita
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.sn == 3)
+        .expect("SN3")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored_a, hash_a, "the genuine transfer must win");
+    // A second transfer needs the first one settled: Rita rejects it
+    // so Alice can emit again, and the reject travels to Alice.
+    emit_reject(&rita, subject_id.clone(), true).await.unwrap();
+    let reject = rita
+        .test_get_tracker_ledger(subject_id.clone(), 4)
+        .await
+        .expect("reject must be readable")
+        .into_iter()
+        .find(|e| e.sn == 4)
+        .expect("SN4");
+    rita.test_inject_inbound(
+        NetworkMessage::new(
+            ComunicateInfo {
+                request_id: String::new(),
+                version: 0,
+                receiver: alice_key.clone(),
+                receiver_actor: "/user/node/distributor".to_owned(),
+            },
+            ActorMessage::DistributionLedgerRes {
+                ledger: vec![reject],
+                is_all: true,
+                transfer_event: None,
+                expected_governance_id: None,
+            },
+        ),
+        &PublicKey::from_str(rita.public_key()).expect("node key"),
+    )
+    .await
+    .unwrap();
+    get_subject(&alice, subject_id.clone(), Some(4), true)
+        .await
+        .unwrap();
+    emit_transfer(&alice, subject_id.clone(), rita_key.clone(), true)
+        .await
+        .unwrap();
+    let history2 = alice
+        .test_get_tracker_ledger(subject_id.clone(), 5)
+        .await
+        .unwrap();
+    let transfer_b = history2
+        .iter()
+        .find(|event| event.sn == 5)
+        .expect("history2")
+        .clone();
+    let hash_b = transfer_b.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    assert!(
+        transfer_b.protocols.is_success(),
+        "premise: the second transfer must succeed"
+    );
+    // Second aux read: a fresh rebuild after a new eviction, so the
+    // complete batch still reloads instead of resuming a cursor.
+    rita.test_evict_verify_cursor_on(&sub_path, subject_id.clone())
+        .await
+        .unwrap();
+    rita.test_pause_aux_ledger_subject(true).await.unwrap();
+    inject_hint_to(
+        &rita,
+        &alice_key,
+        vec![transfer_b.clone()],
+        &transfer_b,
+        true,
+        sub_path.clone(),
+    )
+    .await;
+    let mut holds2 = Vec::new();
+    for _ in 0..100 {
+        holds2 = rita
+            .test_aux_ledger_holds()
+            .await
+            .expect("holds must be readable");
+        if holds2.len() >= holds1.len() + 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        holds2.len() >= holds1.len() + 1,
+        "the second aux read must park, got {holds2:?}"
+    );
+    let mut aux2 = aux_requesters(&rita, &subject_id).await;
+    for _ in 0..100 {
+        aux2 = aux_requesters(&rita, &subject_id).await;
+        if aux2.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(aux2.len(), 1, "one new aux lease, got {aux2:?}");
+    assert!(
+        aux2[0].starts_with(&prefix)
+            && aux2[0] != baseline
+            && aux2[0] != aux1[0],
+        "the second aux id must differ from the baseline and the first: {aux2:?} vs {baseline:?} vs {aux1:?}"
+    );
+    // Release only the per-subject worker: the baseline serving read
+    // must be the only lease left afterwards.
+    rita.test_pause_aux_ledger_subject(false).await.unwrap();
+    let mut rest = Vec::new();
+    for _ in 0..100 {
+        rest = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        if rest == vec![baseline.clone()] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        rest,
+        vec![baseline.clone()],
+        "only the baseline may remain, got {rest:?}"
+    );
+    assert!(
+        aux_requesters(&rita, &subject_id).await.is_empty(),
+        "no aux lease may survive the second read"
+    );
+    poll_sn(&rita, &subject_id, 5).await;
+    let stored2 = rita
+        .test_get_tracker_ledger(subject_id.clone(), 5)
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.sn == 5)
+        .expect("SN5")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored2, hash_b, "the second genuine transfer must win");
+    // Free the baseline: zero total, healthy node, clean handoff.
+    rita.test_pause_get_ledger_up(false).await.unwrap();
+    poll_no_requesters(&rita, &subject_id).await;
+    assert!(
+        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
+            .await
+            .expect("proof read must not fail")
+            .is_none_or(|(sn, _)| sn == 5),
+        "no incorrect proof may be recorded"
+    );
+    assert_eq!(
+        rita.test_deferred_stats().await.unwrap(),
+        (0, 0, 0),
+        "a completed copy holds nothing back"
+    );
+    node_running(&rita).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    rita_node.token.cancel();
+    join_all(
+        nodes
+            .iter_mut()
+            .flat_map(|node| node.handler.iter_mut())
+            .chain(rita_node.handler.iter_mut()),
+    )
+    .await;
+    drop(nodes);
+    drop(dirs);
+    drop(rita_node);
+    drop(rita_dirs);
+}
 /// SLOW: governance recovery must not replay the page-boundary event.
 /// With 257 events the second page overlaps the first under the old
 /// cursor; the duplicate apply used to fail the boot.
@@ -14087,7 +15601,7 @@ async fn remote_ownership_changes_stay_linear() {
         "premise: the final transfer must stay pending"
     );
     assert_eq!(old_owners_now.len(), 2);
-    assert_eq!(stints_now, 12);
+    assert_eq!(stints_now.len(), 12);
     let chain_len = history.len() as u64;
     assert_eq!(chain_len, 26);
 
@@ -14900,7 +16414,7 @@ async fn remote_unique_owners_stay_linear() {
     let mut owner_now = None;
     let mut pending_now = None;
     let mut old_owners_now = Vec::new();
-    let mut stints_now = 0usize;
+    let mut stints_now = Vec::new();
     for _ in 0..100 {
         let (owner, pending, olds, stints) = last_owner_api
             .test_witnesses_ownership(&governance_id, subject_id.clone())
@@ -14910,7 +16424,7 @@ async fn remote_unique_owners_stay_linear() {
         pending_now = pending;
         old_owners_now = olds;
         stints_now = stints;
-        if old_owners_now.len() == 12 && stints_now == 12 {
+        if old_owners_now.len() == 12 && stints_now.len() == 12 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -14965,10 +16479,10 @@ async fn remote_unique_owners_stay_linear() {
         "premise: the final transfer must stay pending"
     );
     assert!(
-        old_owners_now.len() == 12 && stints_now == 12,
+        old_owners_now.len() == 12 && stints_now.len() == 12,
         "premise: expected 12 olds/12 stints, got {} olds/{} stints missing={:?} expected={:?} unexpected={:?} olds_sn={:?} olds_mapped={:?} ledger={:?}",
         old_owners_now.len(),
-        stints_now,
+        stints_now.len(),
         missing,
         expected_idx,
         unexpected,
@@ -15368,7 +16882,7 @@ async fn remote_create_replay_keeps_visibility_across_restart() {
         .unwrap();
     assert_eq!(owner_a, Some(alice_key.clone()));
     assert!(pending_a.is_none());
-    assert!(olds_a.is_empty() && stints_a == 0);
+    assert!(olds_a.is_empty() && stints_a.is_empty());
     let genesis_gov = alice
         .test_get_tracker_ledger(subject_id.clone(), 1)
         .await
@@ -15403,7 +16917,7 @@ async fn remote_create_replay_keeps_visibility_across_restart() {
         .unwrap();
     assert_eq!(owner_b, Some(alice_key.clone()));
     assert!(pending_b.is_none());
-    assert!(olds_b.is_empty() && stints_b == 0);
+    assert!(olds_b.is_empty() && stints_b.is_empty());
     get_subject(&alice, subject_id.clone(), Some(1), true)
         .await
         .unwrap();
@@ -15466,7 +16980,7 @@ async fn remote_create_replay_keeps_visibility_across_restart() {
         .unwrap();
     assert_eq!(owner_c, Some(alice_key.clone()));
     assert!(pending_c.is_none());
-    assert!(olds_c.is_empty() && stints_c == 0);
+    assert!(olds_c.is_empty() && stints_c.is_empty());
 
     // Phase C: pending Transfer. The replay must keep owner,
     // pending, tip and visibility: nothing closes, nothing resets.
@@ -15490,7 +17004,7 @@ async fn remote_create_replay_keeps_visibility_across_restart() {
         .unwrap();
     assert_eq!(owner_d, Some(alice_key.clone()));
     assert_eq!(pending_d, Some(bob_key.clone()));
-    assert!(olds_d.is_empty() && stints_d == 0);
+    assert!(olds_d.is_empty() && stints_d.is_empty());
     alice
         .test_witnesses_create(
             &governance_id,
@@ -15518,7 +17032,7 @@ async fn remote_create_replay_keeps_visibility_across_restart() {
         Some(bob_key.clone()),
         "replayed create must not clear the pending transfer"
     );
-    assert!(olds_e.is_empty() && stints_e == 0);
+    assert!(olds_e.is_empty() && stints_e.is_empty());
 
     // Phase D: stints control. With a closed stint the duplicate
     // create was already ignored with a closed stint; it must stay so.
@@ -15543,7 +17057,7 @@ async fn remote_create_replay_keeps_visibility_across_restart() {
         .unwrap();
     assert_eq!(owner_f, Some(bob_key.clone()));
     assert!(pending_f.is_none());
-    assert_eq!(stints_f, 1);
+    assert_eq!(stints_f.len(), 1);
     assert_eq!(olds_f.len(), 1);
     alice
         .test_witnesses_create(
@@ -15568,7 +17082,7 @@ async fn remote_create_replay_keeps_visibility_across_restart() {
         .unwrap();
     assert_eq!(owner_g, Some(bob_key.clone()));
     assert!(pending_g.is_none());
-    assert_eq!(stints_g, 1);
+    assert_eq!(stints_g.len(), 1);
     assert_eq!(olds_g.len(), 1);
 
     // Phase E: fresh entry at SN 0 still heals through the genesis
@@ -15615,7 +17129,7 @@ async fn remote_create_replay_keeps_visibility_across_restart() {
         .unwrap();
     assert_eq!(owner_h, Some(alice_key.clone()));
     assert!(pending_h.is_none());
-    assert!(olds_h.is_empty() && stints_h == 0);
+    assert!(olds_h.is_empty() && stints_h.is_empty());
 
     for node in nodes.iter_mut() {
         node.token.cancel();
@@ -15933,7 +17447,7 @@ async fn remote_unique_owners_stay_linear_half() {
     let mut owner_now = None;
     let mut pending_now = None;
     let mut old_owners_now = Vec::new();
-    let mut stints_now = 0usize;
+    let mut stints_now = Vec::new();
     for _ in 0..100 {
         let (owner, pending, olds, stints) = last_owner_api
             .test_witnesses_ownership(&governance_id, subject_id.clone())
@@ -15943,7 +17457,7 @@ async fn remote_unique_owners_stay_linear_half() {
         pending_now = pending;
         old_owners_now = olds;
         stints_now = stints;
-        if old_owners_now.len() == 6 && stints_now == 6 {
+        if old_owners_now.len() == 6 && stints_now.len() == 6 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -15961,10 +17475,10 @@ async fn remote_unique_owners_stay_linear_half() {
         "premise: the final transfer must stay pending"
     );
     assert!(
-        old_owners_now.len() == 6 && stints_now == 6,
+        old_owners_now.len() == 6 && stints_now.len() == 6,
         "premise: expected 6 olds/6 stints, got {} olds/{} stints missing={:?}",
         old_owners_now.len(),
-        stints_now,
+        stints_now.len(),
         missing,
     );
     let chain_len = history.len() as u64;
@@ -25596,21 +27110,22 @@ async fn remote_concurrent_divergent_transfer_is_not_proven_or_acknowledged() {
 }
 
 #[test(tokio::test)]
-async fn remote_concurrent_aux_reads_have_independent_leases() {
+async fn remote_concurrent_stale_hash_reads_have_independent_leases() {
     async fn poll_sn(
         api: &ave_core::Api,
         subject_id: &DigestIdentifier,
         want: u64,
     ) {
+        let mut last = String::new();
         for _ in 0..600 {
-            if let Ok(state) = api.get_subject_state(subject_id.clone()).await {
-                if state.sn == want {
-                    return;
-                }
+            match api.get_subject_state(subject_id.clone()).await {
+                Ok(state) if state.sn == want => return,
+                Ok(state) => last = format!("sn {}", state.sn),
+                Err(e) => last = format!("error {e:?}"),
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("timeout waiting for sn {want}");
+        panic!("timeout waiting for sn {want}, last={last}");
     }
     async fn held_acks(api: &ave_core::Api) -> Vec<DigestIdentifier> {
         api.test_held_outbound()
@@ -25773,6 +27288,7 @@ async fn remote_concurrent_aux_reads_have_independent_leases() {
         _ => panic!("full"),
     };
     let transfer_b = forge_ok_evaluation(&transfer_a, fact_ok, &alice_keys);
+    let hash_b = transfer_b.ledger_hash(HashAlgorithm::Blake3).expect("hash");
     inject_ledger_batch(
         &rita,
         &alice_key,
@@ -25790,12 +27306,29 @@ async fn remote_concurrent_aux_reads_have_independent_leases() {
     .await;
     poll_sn(&rita, &subject_id, 3).await;
     let sub_path = format!("/user/node/distributor_{subject_id}");
+    let global_path = "/user/node/distributor".to_owned();
     rita.test_ensure_distributor(subject_id.clone())
         .await
         .unwrap();
-    rita.test_pause_local_hash_after_acquire(true)
-        .await
-        .unwrap();
+    // Park exactly the divergent hint on each worker: the pause is
+    // armed per hash and worker, so the genuine winner can never
+    // satisfy this barrier by mistake.
+    rita.test_pause_local_hash_after_acquire_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &global_path,
+        true,
+    )
+    .await
+    .unwrap();
+    rita.test_pause_local_hash_after_acquire_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
     inject_push_to(
         &rita,
         &alice_key,
@@ -25805,45 +27338,134 @@ async fn remote_concurrent_aux_reads_have_independent_leases() {
     .await;
     inject_push_to(&rita, &alice_key, transfer_b.clone(), sub_path.clone())
         .await;
-    for _ in 0..300 {
-        if rita
-            .test_local_hash_after_acquire_hold_count()
+    let mut holds = Vec::new();
+    for _ in 0..100 {
+        holds = rita
+            .test_local_hash_after_acquire_holds()
             .await
-            .unwrap_or(0)
-            >= 2
-        {
+            .expect("holds must be readable");
+        if holds.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        holds.len(),
+        2,
+        "both stale readers must park exactly once, got {holds:?}"
+    );
+    assert!(
+        holds.iter().all(|(subject, hash, _, _)| {
+            subject == &subject_id.to_string() && hash == &hash_b.to_string()
+        }),
+        "both holds must name the divergent hint on this subject, got {holds:?}"
+    );
+    let workers: std::collections::BTreeSet<_> = holds
+        .iter()
+        .map(|(_, _, worker, _)| worker.clone())
+        .collect();
+    assert_eq!(
+        workers.len(),
+        2,
+        "holds must come from both workers, got {holds:?}"
+    );
+    assert_ne!(
+        holds[0].3, holds[1].3,
+        "attempts must differ per read, got {holds:?}"
+    );
+    let requesters =
+        rita.test_list_requesters(subject_id.clone()).await.unwrap();
+    let lease_prefix = format!("stale_push_check:{subject_id}:");
+    assert_eq!(
+        requesters.len(),
+        2,
+        "concurrent reads must own independent leases, got {requesters:?}"
+    );
+    assert!(
+        requesters.iter().all(|r| r.starts_with(&lease_prefix)),
+        "unexpected requesters: {requesters:?}"
+    );
+    assert_ne!(
+        requesters[0], requesters[1],
+        "requesters must be unique per read, got {requesters:?}"
+    );
+    // Staggered release: freeing the global reader must keep the
+    // per-subject one parked with a live tracker behind it. A shared
+    // fixed requester would stop the tracker here instead.
+    rita.test_pause_local_hash_after_acquire_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &global_path,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut still_parked = false;
+    for _ in 0..100 {
+        let current = rita
+            .test_local_hash_after_acquire_holds()
+            .await
+            .expect("holds must be readable");
+        let here: Vec<_> = current
+            .iter()
+            .filter(|(subject, hash, worker, _)| {
+                subject == &subject_id.to_string()
+                    && hash == &hash_b.to_string()
+                    && worker == &sub_path
+            })
+            .collect();
+        if !here.is_empty() {
+            still_parked = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
-        rita.test_local_hash_after_acquire_hold_count()
-            .await
-            .unwrap()
-            >= 2,
-        "both readers must park holding leases"
+        still_parked,
+        "the per-subject read must survive the global release"
     );
-    let requesters =
-        rita.test_list_requesters(subject_id.clone()).await.unwrap();
-    assert!(
-        requesters.len() >= 2,
-        "concurrent reads must own independent leases, got {requesters:?}"
-    );
-    assert!(
-        requesters.iter().all(|r| r.matches(":").count() >= 2),
-        "requesters must be unique per read, got {requesters:?}"
-    );
-    rita.test_pause_local_hash_after_acquire(false)
+    let current_requesters = rita
+        .test_list_requesters(subject_id.clone())
         .await
-        .unwrap();
+        .expect("requesters must be readable");
+    assert!(
+        current_requesters
+            .iter()
+            .any(|r| r.starts_with(&lease_prefix)),
+        "the per-subject lease must persist, got {current_requesters:?}"
+    );
+    assert_eq!(
+        rita.test_get_tracker_ledger(subject_id.clone(), 3)
+            .await
+            .expect("tracker must answer while the second read is parked")
+            .len(),
+        4,
+        "the applied prefix plus winner must be intact"
+    );
+    rita.test_pause_local_hash_after_acquire_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        false,
+    )
+    .await
+    .unwrap();
     poll_sn(&rita, &subject_id, 3).await;
-    for _ in 0..10 {
-        let _ = rita
+    let mut last_requesters = Vec::new();
+    for _ in 0..100 {
+        last_requesters = rita
             .test_list_requesters(subject_id.clone())
             .await
-            .unwrap_or_default();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+            .expect("requesters must be readable");
+        if last_requesters.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(
+        last_requesters.is_empty(),
+        "no stale lease may survive, got {last_requesters:?}"
+    );
     assert!(
         !held_acks(&rita).await.contains(
             &transfer_b.ledger_hash(HashAlgorithm::Blake3).expect("hash")
@@ -25884,20 +27506,21 @@ async fn remote_divergent_variant_reaches_pre_ack_recheck() {
         subject_id: &DigestIdentifier,
         want: u64,
     ) {
+        let mut last = String::new();
         for _ in 0..600 {
-            if let Ok(state) = api.get_subject_state(subject_id.clone()).await {
-                if state.sn == want {
-                    return;
-                }
+            match api.get_subject_state(subject_id.clone()).await {
+                Ok(state) if state.sn == want => return,
+                Ok(state) => last = format!("sn {}", state.sn),
+                Err(e) => last = format!("error {e:?}"),
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("timeout waiting for sn {want}");
+        panic!("timeout waiting for sn {want}, last={last}");
     }
     async fn held_acks(api: &ave_core::Api) -> Vec<DigestIdentifier> {
         api.test_held_outbound()
             .await
-            .unwrap_or_default()
+            .expect("held outbound must be readable")
             .into_iter()
             .filter_map(|message| match message.message {
                 ActorMessage::DistributionLastEventRes { event_hash } => {
@@ -26095,7 +27718,101 @@ async fn remote_divergent_variant_reaches_pre_ack_recheck() {
     )
     .await;
     poll_sn(&rita, &subject_id, 2).await;
-    // Apply the winner first through the global worker.
+    // Park the divergent variant before its local-tip read, on its own
+    // worker only: the genuine winner must reach the ledger through
+    // another path while B stays parked. The barrier is armed by
+    // (subject, hash, worker), so nothing else can satisfy it.
+    let sub_path = format!("/user/node/distributor_{subject_id}");
+    rita.test_ensure_distributor(subject_id.clone())
+        .await
+        .unwrap();
+    rita.test_pause_verify_before_sn_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
+    // The post-update barrier is armed for B as well: B must never
+    // reach it (its verify fails first), so any entry here would
+    // prove a wrong path instead of an unsupervised completion.
+    rita.test_pause_stale_pre_ack_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
+    inject_push_to(&rita, &alice_key, transfer_b.clone(), sub_path.clone())
+        .await;
+    // B parks before its tip read: this proves it passed next-SN and
+    // authorization with SN2 without reaching any update yet.
+    let mut pre_holds = Vec::new();
+    for _ in 0..100 {
+        pre_holds = rita
+            .test_verify_before_sn_holds()
+            .await
+            .expect("pre-update holds must be readable");
+        let here: Vec<_> = pre_holds
+            .iter()
+            .filter(|(subject, hash, worker, _)| {
+                subject == &subject_id.to_string()
+                    && hash == &hash_b.to_string()
+                    && worker == &sub_path
+            })
+            .collect();
+        if !here.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let here: Vec<_> = pre_holds
+        .iter()
+        .filter(|(subject, hash, worker, _)| {
+            subject == &subject_id.to_string()
+                && hash == &hash_b.to_string()
+                && worker == &sub_path
+        })
+        .collect();
+    assert_eq!(
+        here.len(),
+        1,
+        "exactly the divergent hint must park pre-update, got {pre_holds:?}"
+    );
+    // B parked before any update: SN still 2, no ACKs, no leases, and
+    // the post-update barrier stays empty for B.
+    assert_eq!(
+        get_subject(&rita, subject_id.clone(), None, true)
+            .await
+            .expect("subject must stay readable")
+            .sn,
+        2,
+        "nothing may apply while B is parked"
+    );
+    assert!(
+        !held_acks(&rita).await.contains(&hash_b),
+        "parked B must send no ACK"
+    );
+    assert!(
+        rita.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "the pre-update park must hold no lease"
+    );
+    assert!(
+        rita.test_stale_pre_ack_holds()
+            .await
+            .expect("post-update holds must be readable")
+            .iter()
+            .all(|(subject, hash, _, _)| !(subject == &subject_id.to_string()
+                && hash == &hash_b.to_string())),
+        "B must not reach post-update before the winner lands"
+    );
+    // Apply the genuine winner through the free global worker and
+    // wait for its completion and its ACK.
     inject_push_to(
         &rita,
         &alice_key,
@@ -26104,32 +27821,111 @@ async fn remote_divergent_variant_reaches_pre_ack_recheck() {
     )
     .await;
     poll_sn(&rita, &subject_id, 3).await;
-    // Park the divergent variant at the post-update pre-ACK recheck:
-    // it already lost the apply race, so only the hash comparison
-    // decides, with zero ACK, zero effects and zero requesters.
-    let sub_path = format!("/user/node/distributor_{subject_id}");
-    rita.test_ensure_distributor(subject_id.clone())
+    let acks = held_acks(&rita).await;
+    assert_eq!(
+        acks.iter().filter(|h| *h == &hash_a).count(),
+        1,
+        "the winner must ACK exactly once, got {acks:?}"
+    );
+    assert!(
+        !acks.contains(&hash_b),
+        "the divergent variant must never be ACKed, got {acks:?}"
+    );
+    assert!(
+        rita.test_stale_pre_ack_holds()
+            .await
+            .expect("post-update holds must be readable")
+            .iter()
+            .all(|(subject, hash, _, _)| !(subject == &subject_id.to_string()
+                && hash == &hash_b.to_string())),
+        "the post-update barrier must stay empty for B"
+    );
+    // Arm the transfer-verifier recheck: B must judge the winner by
+    // hash equality, never by SN alone.
+    rita.test_pause_local_hash_after_acquire(true)
         .await
         .unwrap();
-    rita.test_pause_stale_pre_ack(true).await.unwrap();
-    inject_push_to(&rita, &alice_key, transfer_b.clone(), sub_path.clone())
-        .await;
-    for _ in 0..300 {
-        if rita.test_stale_pre_ack_hold_count().await.unwrap_or(0) >= 1 {
+    rita.test_pause_verify_before_sn_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut recheck = String::new();
+    for _ in 0..100 {
+        let current = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        let found: Vec<_> = current
+            .iter()
+            .filter(|r| r.starts_with("verify_before_sn_check:"))
+            .cloned()
+            .collect();
+        if found.len() == 1 {
+            recheck = found[0].clone();
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(
-        rita.test_stale_pre_ack_hold_count().await.unwrap(),
-        1,
-        "divergent must park at pre-ACK recheck"
+    assert!(
+        recheck.starts_with(&format!("verify_before_sn_check:{subject_id}:")),
+        "the re-read must hold an identified lease, got {recheck:?}"
     );
-    rita.test_pause_stale_pre_ack(false).await.unwrap();
+    rita.test_pause_local_hash_after_acquire(false)
+        .await
+        .unwrap();
+    // B completes with zero ACKs, zero effects and zero leases; the
+    // ledger keeps exclusively the genuine variant. Give the recheck
+    // time to finish its tracker read and release its lease first.
+    let mut drained = Vec::new();
+    for _ in 0..100 {
+        drained = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        if drained.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        drained.is_empty(),
+        "no lease may survive the divergent recheck, got {drained:?}"
+    );
     for _ in 0..10 {
         assert!(
             !held_acks(&rita).await.contains(&hash_b),
             "divergent never ACKed"
+        );
+        let stored_now = rita
+            .test_get_tracker_ledger(subject_id.clone(), 3)
+            .await
+            .expect("ledger must stay readable")
+            .iter()
+            .find(|event| event.sn == 3)
+            .expect("SN3")
+            .ledger_hash(HashAlgorithm::Blake3)
+            .expect("hash");
+        assert_eq!(stored_now, hash_a, "the ledger must stay genuine");
+        assert!(
+            rita.test_get_verified_transfer_sn(
+                &governance_id,
+                subject_id.clone()
+            )
+            .await
+            .expect("proof read must not fail")
+            .is_none(),
+            "the divergent variant must record no proof"
+        );
+        assert!(
+            rita.test_list_requesters(subject_id.clone())
+                .await
+                .expect("requesters must be readable")
+                .is_empty(),
+            "no lease may reappear after the divergent recheck"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -26137,8 +27933,502 @@ async fn remote_divergent_variant_reaches_pre_ack_recheck() {
         !rita
             .test_has_live_requesters(subject_id.clone())
             .await
-            .unwrap_or(false),
+            .expect("requesters must be readable"),
         "no requester survives the divergent pre-ACK"
+    );
+    let stored_hash = rita
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap()
+        .iter()
+        .find(|event| event.sn == 3)
+        .expect("SN3")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored_hash, hash_a);
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    rita_node.token.cancel();
+    join_all(
+        nodes
+            .iter_mut()
+            .flat_map(|node| node.handler.iter_mut())
+            .chain(rita_node.handler.iter_mut()),
+    )
+    .await;
+    drop(nodes);
+    drop(dirs);
+    drop(rita_node);
+    drop(rita_dirs);
+}
+
+#[test(tokio::test)]
+async fn remote_identical_variant_reaches_pre_ack_and_acks() {
+    async fn poll_sn(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+        want: u64,
+    ) {
+        let mut last = String::new();
+        for _ in 0..600 {
+            match api.get_subject_state(subject_id.clone()).await {
+                Ok(state) if state.sn == want => return,
+                Ok(state) => last = format!("sn {}", state.sn),
+                Err(e) => last = format!("error {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timeout waiting for sn {want}, last={last}");
+    }
+    async fn held_acks(api: &ave_core::Api) -> Vec<DigestIdentifier> {
+        api.test_held_outbound()
+            .await
+            .expect("held outbound must be readable")
+            .into_iter()
+            .filter_map(|message| match message.message {
+                ActorMessage::DistributionLastEventRes { event_hash } => {
+                    Some(event_hash)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    async fn inject_push_to(
+        api: &ave_core::Api,
+        from: &PublicKey,
+        ledger: Ledger,
+        receiver_actor: String,
+    ) {
+        let receiver = PublicKey::from_str(api.public_key()).expect("node key");
+        api.test_inject_inbound(
+            NetworkMessage::new(
+                ComunicateInfo {
+                    request_id: String::new(),
+                    version: 0,
+                    receiver,
+                    receiver_actor,
+                },
+                ActorMessage::DistributionLastEventReq {
+                    ledger: Box::new(ledger),
+                },
+            ),
+            from,
+        )
+        .await
+        .unwrap();
+    }
+    let (mut nodes, dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let boot_addr = nodes[0].listen_address.clone();
+    let boot_peer = nodes[0].api.peer_id().to_string();
+    let rita_signer = Ed25519Signer::generate().unwrap();
+    let rita_key = PublicKey::new(
+        ave_common::identity::keys::DSAlgorithm::Ed25519,
+        rita_signer.public_key_bytes(),
+    )
+    .unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&alice]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": { "add": [
+                {"name": "Alice", "key": alice.public_key()},
+                {"name": "Rita", "key": rita_key.to_string()},
+            ]},
+            "schemas": { "add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0}
+            }]},
+            "roles": {
+                "governance": {"add": {"witness": ["Alice"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [{"name": "Owner", "namespace": []}, {"name": "Rita", "namespace": []}],
+                        "creator": [{"name": "Alice", "namespace": [], "quantity": "infinity"}, {"name": "Rita", "namespace": [], "quantity": "infinity"}],
+                        "issuer": [{"name": "Alice", "namespace": []}]
+                    }
+                }]
+            }
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    alice.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&alice, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let rita_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut rita_node, rita_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Addressable,
+        listen_address: format!("/memory/{rita_port}"),
+        peers: vec![RoutingNode {
+            peer_id: boot_peer.clone(),
+            address: vec![boot_addr.clone()],
+        }],
+        always_accept: true,
+        keys: Some(ave_common::identity::keys::KeyPair::Ed25519(rita_signer)),
+        ..Default::default()
+    })
+    .await;
+    let rita = rita_node.api.clone();
+    node_running(&rita).await.unwrap();
+    rita.authorize_governance(
+        governance_id.clone(),
+        ave_core::auth::AuthWitness::One(
+            PublicKey::from_str(owner.public_key()).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    rita.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&rita, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let alice_key = PublicKey::from_str(alice.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLedgerRes,
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        alice
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(
+                    PublicKey::from_str(rita.public_key()).expect("node key"),
+                ),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    for message in [
+        FaultMessage::DistributionLastEventRes,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        rita.test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message,
+            peer: Some(alice_key.clone()),
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    }
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    for data in [1u64, 2] {
+        emit_fact(
+            &alice,
+            subject_id.clone(),
+            json!({"ModOne": {"data": data}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    emit_transfer(&alice, subject_id.clone(), rita_key.clone(), true)
+        .await
+        .unwrap();
+    let history = alice
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap();
+    let hfind = |sn: u64| {
+        history
+            .iter()
+            .find(|event| event.sn == sn)
+            .expect("history")
+            .clone()
+    };
+    let transfer_a = hfind(3);
+    let fact2 = hfind(2);
+    let hash_a = transfer_a.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    assert!(
+        transfer_a.protocols.is_success(),
+        "premise: the genuine transfer must succeed so the identical copy shares its verdict path"
+    );
+    inject_ledger_batch(
+        &rita,
+        &alice_key,
+        vec![hfind(0), hfind(1), fact2.clone()],
+        None,
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 2).await;
+    // Park the identical duplicate before its local-tip read, on its own
+    // worker only: the genuine winner must reach the ledger through
+    // another path while the copy stays parked.
+    let sub_path = format!("/user/node/distributor_{subject_id}");
+    rita.test_ensure_distributor(subject_id.clone())
+        .await
+        .unwrap();
+    rita.test_pause_verify_before_sn_for(
+        subject_id.clone(),
+        hash_a.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
+    // The post-update barrier is armed for the identical hash: the copy
+    // must reach it after losing the apply race, proving it went through
+    // update_ledger stale into the pre-ACK re-read instead of an early
+    // shortcut.
+    rita.test_pause_stale_pre_ack_for(
+        subject_id.clone(),
+        hash_a.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
+    inject_push_to(&rita, &alice_key, transfer_a.clone(), sub_path.clone())
+        .await;
+    let mut pre_holds = Vec::new();
+    for _ in 0..100 {
+        pre_holds = rita
+            .test_verify_before_sn_holds()
+            .await
+            .expect("pre-update holds must be readable");
+        let here: Vec<_> = pre_holds
+            .iter()
+            .filter(|(subject, hash, worker, _)| {
+                subject == &subject_id.to_string()
+                    && hash == &hash_a.to_string()
+                    && worker == &sub_path
+            })
+            .collect();
+        if !here.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let here: Vec<_> = pre_holds
+        .iter()
+        .filter(|(subject, hash, worker, _)| {
+            subject == &subject_id.to_string()
+                && hash == &hash_a.to_string()
+                && worker == &sub_path
+        })
+        .collect();
+    assert_eq!(
+        here.len(),
+        1,
+        "exactly the identical copy must park pre-update, got {pre_holds:?}"
+    );
+    assert_eq!(
+        get_subject(&rita, subject_id.clone(), None, true)
+            .await
+            .expect("subject must stay readable")
+            .sn,
+        2,
+        "nothing may apply while the copy is parked"
+    );
+    assert!(
+        held_acks(&rita).await.is_empty(),
+        "parked copy must send no ACK"
+    );
+    assert!(
+        rita.test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "the pre-update park must hold no lease"
+    );
+    assert!(
+        rita.test_stale_pre_ack_holds()
+            .await
+            .expect("post-update holds must be readable")
+            .iter()
+            .all(|(subject, hash, _, _)| !(subject == &subject_id.to_string()
+                && hash == &hash_a.to_string())),
+        "the copy must not reach post-update before the winner lands"
+    );
+    // Apply the genuine winner through the free global worker and wait
+    // for its completion and its ACK.
+    inject_push_to(
+        &rita,
+        &alice_key,
+        transfer_a.clone(),
+        "/user/node/distributor".to_owned(),
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 3).await;
+    let acks = held_acks(&rita).await;
+    assert_eq!(
+        acks.iter().filter(|h| *h == &hash_a).count(),
+        1,
+        "the winner must ACK exactly once, got {acks:?}"
+    );
+    assert!(
+        rita.test_stale_pre_ack_holds()
+            .await
+            .expect("post-update holds must be readable")
+            .iter()
+            .all(|(subject, hash, worker, _)| !(subject
+                == &subject_id.to_string()
+                && hash == &hash_a.to_string()
+                && worker == &sub_path)),
+        "the post-update barrier must stay empty until the copy is released"
+    );
+    // Release the copy: it must judge the winner by hash equality, reach
+    // the post-update pre-ACK recheck and park there with its identified
+    // lease before sending its own ACK.
+    rita.test_pause_verify_before_sn_for(
+        subject_id.clone(),
+        hash_a.clone(),
+        &sub_path,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut post_holds = Vec::new();
+    for _ in 0..100 {
+        post_holds = rita
+            .test_stale_pre_ack_holds()
+            .await
+            .expect("post-update holds must be readable");
+        let here: Vec<_> = post_holds
+            .iter()
+            .filter(|(subject, hash, worker, _)| {
+                subject == &subject_id.to_string()
+                    && hash == &hash_a.to_string()
+                    && worker == &sub_path
+            })
+            .collect();
+        if !here.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let post_here: Vec<_> = post_holds
+        .iter()
+        .filter(|(subject, hash, worker, _)| {
+            subject == &subject_id.to_string()
+                && hash == &hash_a.to_string()
+                && worker == &sub_path
+        })
+        .collect();
+    assert_eq!(
+        post_here.len(),
+        1,
+        "the identical copy must park at pre-ACK, got {post_holds:?}"
+    );
+    // While parked post-update: still one ACK (the winner), ledger still
+    // genuine, and the re-read holds its identified lease.
+    assert_eq!(
+        held_acks(&rita)
+            .await
+            .iter()
+            .filter(|h| *h == &hash_a)
+            .count(),
+        1,
+        "the parked copy must not ACK before its release"
+    );
+    let stored_parked = rita
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .expect("ledger must stay readable")
+        .iter()
+        .find(|event| event.sn == 3)
+        .expect("SN3")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored_parked, hash_a, "the ledger must stay genuine");
+    // Release and expect exactly the second ACK for the same hash, then
+    // zero leases and stability.
+    rita.test_pause_stale_pre_ack_for(
+        subject_id.clone(),
+        hash_a.clone(),
+        &sub_path,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut two_acks = Vec::new();
+    for _ in 0..100 {
+        two_acks = held_acks(&rita).await;
+        if two_acks.iter().filter(|h| *h == &hash_a).count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        two_acks.iter().filter(|h| *h == &hash_a).count(),
+        2,
+        "winner and identical copy must ACK once each, got {two_acks:?}"
+    );
+    let mut drained = Vec::new();
+    for _ in 0..100 {
+        drained = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        if drained.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        drained.is_empty(),
+        "no lease may survive the identical recheck, got {drained:?}"
+    );
+    for _ in 0..10 {
+        assert_eq!(
+            held_acks(&rita)
+                .await
+                .iter()
+                .filter(|h| *h == &hash_a)
+                .count(),
+            2,
+            "exactly two ACKs must remain stable"
+        );
+        let stored_now = rita
+            .test_get_tracker_ledger(subject_id.clone(), 3)
+            .await
+            .expect("ledger must stay readable")
+            .iter()
+            .find(|event| event.sn == 3)
+            .expect("SN3")
+            .ledger_hash(HashAlgorithm::Blake3)
+            .expect("hash");
+        assert_eq!(stored_now, hash_a, "the ledger must stay genuine");
+        assert!(
+            rita.test_list_requesters(subject_id.clone())
+                .await
+                .expect("requesters must be readable")
+                .is_empty(),
+            "no lease may reappear after the identical recheck"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !rita
+            .test_has_live_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable"),
+        "no requester survives the identical pre-ACK"
     );
     let stored_hash = rita
         .test_get_tracker_ledger(subject_id.clone(), 3)
@@ -26355,20 +28645,43 @@ async fn fragmented_push_retry_case(intermediate: bool) {
         .ledger_hash(HashAlgorithm::Blake3)
         .expect("fact hash");
     for _ in 0..300 {
-        let (initial_failures, resends, acks, live_groups, live_timers) =
-            b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+        let (
+            initial_failures,
+            resends,
+            acks,
+            live_groups,
+            live_timers,
+            opens,
+            closes,
+            arms,
+            gones,
+        ) = b.test_push_frag_stats(subject_id.clone()).await.unwrap();
         if initial_failures == 1
             && !resends.is_empty()
             && resends.iter().all(|group| group == &fact_hash)
             && acks == 1
             && (live_groups, live_timers) == (0, 0)
+            && (opens, closes) == (1, 1)
+            && arms == gones
+            && arms >= 1
+            && live_groups >= 0
+            && live_timers >= 0
         {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let (initial_failures, resends, acks, live_groups, live_timers) =
-        b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+    let (
+        initial_failures,
+        resends,
+        acks,
+        live_groups,
+        live_timers,
+        opens,
+        closes,
+        arms,
+        gones,
+    ) = b.test_push_frag_stats(subject_id.clone()).await.unwrap();
     assert_eq!(
         initial_failures, 1,
         "the injected first-send failure must fire, not just the timer"
@@ -26384,12 +28697,35 @@ async fn fragmented_push_retry_case(intermediate: bool) {
         (0, 0),
         "no group or timer may stay pending on the sender"
     );
+    assert_eq!(
+        (opens, closes),
+        (1, 1),
+        "the group must open and close exactly once, got ({opens}, {closes})"
+    );
+    assert_eq!(
+        arms, gones,
+        "every armed timer must be gone, got ({arms}, {gones})"
+    );
+    assert!(arms >= 1, "at least one timer arm must exist, got {arms}");
+    assert!(
+        live_groups >= 0 && live_timers >= 0,
+        "counters must never go negative, got ({live_groups}, {live_timers})"
+    );
     // Stability in both ends: the ack stays exactly one and no group,
     // timer or assembly reappears while quiescent.
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let (failures, _, stable_acks, groups, timers) =
-            b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+        let (
+            failures,
+            _,
+            stable_acks,
+            groups,
+            timers,
+            s_opens,
+            s_closes,
+            s_arms,
+            s_gones,
+        ) = b.test_push_frag_stats(subject_id.clone()).await.unwrap();
         assert_eq!(failures, 1, "the initial failure stays pinned");
         assert_eq!(stable_acks, 1, "the ack stays exactly one");
         assert_eq!(
@@ -26397,17 +28733,41 @@ async fn fragmented_push_retry_case(intermediate: bool) {
             (0, 0),
             "no group or timer may reappear while quiescent"
         );
+        assert_eq!(
+            (s_opens, s_closes),
+            (1, 1),
+            "opens and closes stay exactly one while quiescent"
+        );
+        assert_eq!(
+            (s_arms, s_gones),
+            (arms, gones),
+            "timer arms and gones stay balanced while quiescent"
+        );
         let (assemblies, _, _, _, expired) =
             a.test_fragment_stats().await.unwrap();
         assert_eq!(assemblies, 0, "no live assembly may reappear");
         assert_eq!(expired, 0, "no assembly may expire while quiescent");
     }
-    let (r_failures, r_resends, r_acks, r_groups, r_timers) =
-        a.test_push_frag_stats(subject_id.clone()).await.unwrap();
+    let (
+        r_failures,
+        r_resends,
+        r_acks,
+        r_groups,
+        r_timers,
+        r_opens,
+        r_closes,
+        r_arms,
+        r_gones,
+    ) = a.test_push_frag_stats(subject_id.clone()).await.unwrap();
     assert_eq!(
         (r_failures, r_acks, r_groups, r_timers),
         (0, 0, 0, 0),
         "the receiver runs no push lifecycle of its own"
+    );
+    assert_eq!(
+        (r_opens, r_closes, r_arms, r_gones),
+        (0, 0, 0, 0),
+        "the receiver opens no group and arms no timer"
     );
     assert!(
         r_resends.is_empty(),
@@ -26451,6 +28811,13 @@ async fn fragmented_push_retry_case(intermediate: bool) {
 #[test(tokio::test)]
 async fn fragmented_push_retries_after_initial_fragment_send_failure() {
     fragmented_push_retry_case(false).await;
+}
+
+/// A fragmented push whose intermediate send fails still completes:
+/// the coordinator resends the whole group under the same identity
+/// until the receiver assembles and acks it exactly once.
+#[test(tokio::test)]
+async fn fragmented_push_retries_after_intermediate_fragment_send_failure() {
     fragmented_push_retry_case(true).await;
 }
 
@@ -26573,6 +28940,54 @@ async fn fragmented_push_exhaustion_closes_once() {
             .await
             .unwrap();
     let bulk = "y".repeat(1200 * 1024);
+    // The accumulator starts empty: an all-zero snapshot must not
+    // read as a completed cycle, so the poll predicate below is
+    // checked against it before the push runs.
+    let initial = b
+        .test_push_frag_stats(subject_id.clone())
+        .await
+        .expect("initial frag stats must be readable");
+    assert_eq!(
+        initial,
+        (0, Vec::new(), 0, 0, 0, 0, 0, 0, 0),
+        "accumulators start empty, got {initial:?}"
+    );
+    fn exhaustion_done(
+        snapshot: &(
+            u64,
+            Vec<DigestIdentifier>,
+            u64,
+            i64,
+            i64,
+            u64,
+            u64,
+            u64,
+            u64,
+        ),
+    ) -> bool {
+        let (
+            _,
+            resends,
+            acks,
+            live_groups,
+            live_timers,
+            opens,
+            closes,
+            arms,
+            gones,
+        ) = snapshot;
+        !resends.is_empty()
+            && *acks == 0
+            && (*live_groups, *live_timers) == (0, 0)
+            && (*opens, *closes) == (1, 1)
+            && arms == gones
+            && *live_groups >= 0
+            && *live_timers >= 0
+    }
+    assert!(
+        !exhaustion_done(&initial),
+        "the empty snapshot must not satisfy the exhaustion predicate"
+    );
     emit_fact(
         &b,
         subject_id.clone(),
@@ -26582,19 +28997,36 @@ async fn fragmented_push_exhaustion_closes_once() {
     .await
     .unwrap();
 
-    // Poll until the group and timer are gone: exhaustion closed them.
+    // Poll until exhaustion opened once, resent, closed once and left
+    // no live group or timer with balanced arms. The opens == 1 gate
+    // proves the cycle really ran instead of passing on the initial
+    // empty state.
+    let mut last = initial.clone();
     for _ in 0..300 {
-        let (_, _, acks, live_groups, live_timers) =
-            b.test_push_frag_stats(subject_id.clone()).await.unwrap();
-        if acks == 0 && live_groups == 0 && live_timers == 0 {
-            // The group opened once, so zero now means exactly one
-            // close; a double close would read negative.
+        last = b
+            .test_push_frag_stats(subject_id.clone())
+            .await
+            .expect("frag stats must be readable");
+        if exhaustion_done(&last) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let (initial_failures, resends, acks, live_groups, live_timers) =
-        b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+    assert!(
+        exhaustion_done(&last),
+        "exhaustion must open once, resend, close once and leave no live group or timer, got {last:?}"
+    );
+    let (
+        initial_failures,
+        resends,
+        acks,
+        live_groups,
+        live_timers,
+        opens,
+        closes,
+        arms,
+        gones,
+    ) = last;
     assert_eq!(acks, 0, "no ack may arrive when every fragment drops");
     assert!(
         !resends.is_empty(),
@@ -26605,6 +29037,15 @@ async fn fragmented_push_exhaustion_closes_once() {
         (0, 0),
         "exhaustion must leave no group or timer, got ({live_groups}, {live_timers})"
     );
+    assert_eq!(
+        (opens, closes),
+        (1, 1),
+        "exhaustion must open and close the group exactly once, got ({opens}, {closes})"
+    );
+    assert_eq!(
+        arms, gones,
+        "every armed timer must be gone, got ({arms}, {gones})"
+    );
     assert!(
         live_groups >= 0 && live_timers >= 0,
         "counters must never go negative, got ({live_groups}, {live_timers})"
@@ -26613,16 +29054,36 @@ async fn fragmented_push_exhaustion_closes_once() {
         initial_failures, 0,
         "dropped sends are not send failures, got {initial_failures}"
     );
-    // Stability: no negative drift and no late ack while quiescent.
+    // Stability: opens and closes stay exactly one, timers stay
+    // balanced, and no late ack appears while quiescent.
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let (_, _, stable_acks, groups, timers) =
-            b.test_push_frag_stats(subject_id.clone()).await.unwrap();
+        let (
+            _,
+            _,
+            stable_acks,
+            groups,
+            timers,
+            s_opens,
+            s_closes,
+            s_arms,
+            s_gones,
+        ) = b.test_push_frag_stats(subject_id.clone()).await.unwrap();
         assert_eq!(stable_acks, 0, "no late ack may appear");
         assert_eq!(
             (groups, timers),
             (0, 0),
             "no group or timer may reappear, got ({groups}, {timers})"
+        );
+        assert_eq!(
+            (s_opens, s_closes),
+            (1, 1),
+            "opens and closes stay exactly one, got ({s_opens}, {s_closes})"
+        );
+        assert_eq!(
+            (s_arms, s_gones),
+            (arms, gones),
+            "timer arms and gones stay balanced, got ({s_arms}, {s_gones})"
         );
         assert!(
             groups >= 0 && timers >= 0,

@@ -13,7 +13,7 @@ use ave_common::{
     },
     identity::{
         PublicKey,
-        keys::{Ed25519Signer, KeyPair},
+        keys::{DSA, Ed25519Signer, KeyPair},
     },
     response::RequestEventDB,
 };
@@ -12174,51 +12174,32 @@ async fn test_witness_copy_offers_only_head_range() {
         interval_secs: 3600,
         ..Default::default()
     });
-    let (mut nodes, _dirs) =
-        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
-            bootstrap: vec![vec![]],
-            addressable: vec![vec![0]],
-            always_accept: true,
-            ledger_batch_size: Some(1),
-            tracker_sync: idle_sync,
-            ..Default::default()
-        })
-        .await;
+    // W starts as a bare key without a node: pushes to it fail fast
+    // instead of burning one retry exhaustion per request, and there
+    // is no witness to pre-seed, so the calendar build needs no
+    // drops. The witness node joins after the calendar, born empty.
+    let witness_keys = KeyPair::Ed25519(Ed25519Signer::generate().unwrap());
+    let witness_pub = witness_keys.public_key();
+    let owner_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let owner_addr = format!("/memory/{owner_port}");
+    let (owner_data, owner_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Bootstrap,
+        listen_address: owner_addr.clone(),
+        peers: vec![],
+        always_accept: true,
+        ledger_batch_size: Some(1),
+        tracker_sync: idle_sync.clone(),
+        ..Default::default()
+    })
+    .await;
+    node_running(&owner_data.api).await.unwrap();
+    let mut nodes = vec![owner_data];
+    let mut _dirs = owner_dirs;
     let owner = nodes[0].api.clone();
-    let witness = nodes[1].api.clone();
 
-    let governance_id =
-        create_and_authorize_governance(&owner, vec![&witness]).await;
-    // Block every push to the witness while the calendar builds: the
-    // witness must start empty and fetch each batch through a held
-    // offer below, never via a pre-seeding push. The drops lift after
-    // the calendar so the witness can pull the gov once.
-    let witness_key = PublicKey::from_str(witness.public_key()).unwrap();
-    for message in [
-        FaultMessage::DistributionLedgerRes,
-        FaultMessage::DistributionLastEventReq,
-        FaultMessage::DistributionLastEventRes,
-        FaultMessage::DistributionGetLastSn,
-        FaultMessage::UpdateOffer,
-        FaultMessage::UpdateNoOffer,
-        FaultMessage::GovernanceVersionReq,
-        FaultMessage::GovernanceVersionRes,
-        FaultMessage::TrackerSyncReq,
-        FaultMessage::TrackerSyncRes,
-    ] {
-        owner
-            .test_install_fault(FaultRule {
-                direction: FaultDirection::Outbound,
-                message,
-                peer: Some(witness_key.clone()),
-                remaining: None,
-                action: FaultAction::Drop,
-            })
-            .await
-            .unwrap();
-    }
+    let governance_id = create_and_authorize_governance(&owner, vec![]).await;
     let json = json!({
-        "members": {"add": [{"name": "W", "key": witness.public_key()}]},
+        "members": {"add": [{"name": "W", "key": witness_pub.to_string()}]},
         "schemas": {"add": [{
             "id": "Example",
             "contract": EXAMPLE_CONTRACT,
@@ -12257,14 +12238,17 @@ async fn test_witness_copy_offers_only_head_range() {
     let viewpoints = ["agua", "basura"];
     // Fixed grant (agua only) with alternating facts: W reads agua
     // facts Clear and basura facts Opaque, so the whole suffix spans
-    // several ranges while each head offer stays a single range.
-    // Twelve facts give enough alternations to walk several head
-    // ranges stepwise while keeping the test within its budget.
-    for (i, viewpoint) in viewpoints.iter().cycle().take(12).enumerate() {
+    // several ranges while each head offer stays a single range. Three
+    // facts give enough head ranges to walk several offers stepwise
+    // while keeping the test within its time budget: the e2e proves
+    // offer discipline (one range per offer, counts, stability), not
+    // suffix scale (the wire-cap fixture covers a 100k-range suffix);
+    // every assertion family below is count-agnostic and the tip
+    // constant pins the exact size.
+    for (i, viewpoint) in viewpoints.iter().cycle().take(3).enumerate() {
         let data = (i + 1) as i32;
-        // No witness gov pull here: drops already block every push,
-        // so the witness starts empty and fetches each batch through
-        // a held offer below.
+        // No witness node exists yet: nothing can pre-seed it, so
+        // each batch is fetched later through a held offer below.
         emit_fact_viewpoints(
             &owner,
             subject_id.clone(),
@@ -12275,8 +12259,8 @@ async fn test_witness_copy_offers_only_head_range() {
         .await
         .unwrap();
     }
-    // Ledger tip the offers must head at: genesis plus twelve facts.
-    let tip = 12u64;
+    // Ledger tip the offers must head at: genesis plus three facts.
+    let tip = 3u64;
     let ledger = owner
         .test_get_tracker_ledger(subject_id.clone(), tip)
         .await
@@ -12284,9 +12268,40 @@ async fn test_witness_copy_offers_only_head_range() {
     assert_eq!(ledger.len(), (tip + 1) as usize);
     let cap = ave_network::MAX_APP_MESSAGE_BYTES as usize;
 
-    // Drops lift: the witness pulls the gov once, still with an empty
-    // tracker tip, so every batch below needs a held offer.
-    owner.test_clear_faults().await.unwrap();
+    // The calendar is complete and every build distribution already
+    // exhausted against the key without a node, so nothing is in
+    // flight when the witness joins born empty.
+    let witness_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (witness_data, mut witness_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Addressable,
+        listen_address: format!("/memory/{witness_port}"),
+        peers: vec![RoutingNode {
+            peer_id: owner.peer_id().to_string(),
+            address: vec![owner_addr.clone()],
+        }],
+        keys: Some(witness_keys),
+        always_accept: true,
+        ledger_batch_size: Some(1),
+        tracker_sync: idle_sync.clone(),
+        ..Default::default()
+    })
+    .await;
+    node_running(&witness_data.api).await.unwrap();
+    _dirs.append(&mut witness_dirs);
+    nodes.push(witness_data);
+    let witness = nodes[1].api.clone();
+    // The witness node did not exist at governance creation, so it
+    // authorizes itself now: the owner is its governance witness for
+    // the pull below.
+    witness
+        .authorize_governance(
+            governance_id.clone(),
+            AuthWitness::One(PublicKey::from_str(owner.public_key()).unwrap()),
+        )
+        .await
+        .unwrap();
+    // The witness pulls the gov once, still with an empty tracker
+    // tip, so every batch below needs a held offer.
     witness.update_subject(governance_id.clone()).await.unwrap();
     let gov_tip = get_subject(&owner, governance_id.clone(), None, true)
         .await
@@ -12339,6 +12354,7 @@ async fn test_witness_copy_offers_only_head_range() {
     let mut transported_ranges = 0usize;
     let mut max_ranges = 0usize;
     let mut tips: Vec<u64> = vec![];
+    let mut head_wires: Vec<usize> = vec![];
     // Stepwise only the first three head batches: enough to pin
     // single-range offers, head SN, wire cap and tip movement. The
     // rest converges freely below, avoiding updater retry timeouts
@@ -12421,6 +12437,10 @@ async fn test_witness_copy_offers_only_head_range() {
             wire < cap,
             "a single head range stays under the wire cap ({wire} < {cap})"
         );
+        // Keep the evidence inside the loop: a later offer from another
+        // sweep must never stand in for this step's head, and an absent
+        // offer must never read as zero.
+        head_wires.push(wire);
         max_ranges = max_ranges.max(offer.ranges.len());
         transported_ranges += offer.ranges.len();
         seen += 1;
@@ -12473,8 +12493,11 @@ async fn test_witness_copy_offers_only_head_range() {
         // Stability: no duplicate or extra request may appear while
         // the fetch stays held. The first snapshot alone cannot prove
         // uniqueness: a duplicate released alongside the valid one
-        // would vanish into the next baseline.
-        for _ in 0..30 {
+        // would vanish into the next baseline. Fifteen rounds (1.5s)
+        // bound the window: same-sweep duplicates process within
+        // milliseconds, and the per-step barrier above already proved
+        // the exact single fetch.
+        for _ in 0..15 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let stable: Vec<_> = witness
                 .test_held_outbound()
@@ -12518,7 +12541,9 @@ async fn test_witness_copy_offers_only_head_range() {
         // released fetch. A duplicate emitted alongside it would be
         // released too and processed as well. Reassert after a bounded
         // quiescence window so a late duplicate cannot hide behind the
-        // first increment.
+        // first increment. Fifteen rounds (1.5s) bound the window for
+        // the same reason as above; the exact increment was already
+        // proved by the barrier just before.
         let mut served = served_before;
         for _ in 0..300 {
             served = owner
@@ -12535,7 +12560,7 @@ async fn test_witness_copy_offers_only_head_range() {
             served_before + 1,
             "exactly one fetch may reach the server per step"
         );
-        for _ in 0..30 {
+        for _ in 0..15 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let stable = owner
                 .test_serve_processed_count(subject_id.clone())
@@ -12562,94 +12587,21 @@ async fn test_witness_copy_offers_only_head_range() {
         transported_ranges, seen,
         "the wire carries exactly one range per observed offer"
     );
+    // Every observed step kept its own head wire: no missing offer may
+    // read as zero and no later offer may stand in for an earlier step.
+    assert_eq!(
+        head_wires.len(),
+        seen,
+        "every observed step must keep its head wire, got {head_wires:?} for {seen} steps"
+    );
+    assert!(
+        head_wires.iter().all(|wire| *wire > 0 && *wire < cap),
+        "every head wire must sit strictly inside the cap, got {head_wires:?} with cap {cap}"
+    );
     for window in tips.windows(2) {
         assert!(
             window[1] > window[0],
             "the tip must keep moving, got {tips:?}"
-        );
-    }
-    // Build the complete suffix offer (one range per remaining SN, as
-    // the alternating viewpoints produce) and measure the whole network
-    // message. The scaled shape below checks behavior at the wire cap.
-    {
-        use ave_core::governance::witnesses_register::TrackerDeliveryRange;
-        let mut full_ranges = Vec::new();
-        for sn in 1..=tip {
-            full_ranges.push(TrackerDeliveryRange {
-                from_sn: sn,
-                to_sn: sn,
-                mode:
-                    ave_core::governance::witnesses_register::TrackerDeliveryMode::Clear,
-            });
-        }
-        let full_offer = ave_core::update::UpdateWitnessOffer {
-            kind: ave_core::update::UpdateSubjectKind::Tracker,
-            sn: tip,
-            clear_sn: None,
-            ranges: full_ranges,
-        };
-        let probe = NetworkMessage::new(
-            ComunicateInfo {
-                request_id: String::new(),
-                version: 0,
-                receiver: PublicKey::from_str(witness.public_key()).unwrap(),
-                receiver_actor: "/user/node/distributor".to_owned(),
-            },
-            ActorMessage::UpdateOffer { offer: full_offer },
-        );
-        let full_wire = rmp_serde::to_vec(&probe).unwrap().len();
-        // With twelve alternating facts the untrimmed suffix carries
-        // more ranges than the head and must be larger. The scaled
-        // shape below exercises the wire cap. A mutant without the
-        // trim ships this suffix and fails the head-only assertions.
-        let head_wire = {
-            let raw = held_offer_messages(&owner).await;
-            if raw.is_empty() {
-                0
-            } else {
-                rmp_serde::to_vec(&raw[0]).unwrap().len()
-            }
-        };
-        assert!(
-            full_wire > head_wire,
-            "the untrimmed suffix must be larger than the head offer ({full_wire} > {head_wire})"
-        );
-        // Scale the suffix to the cap: repeating the observed
-        // alternating shape to one hundred thousand ranges exceeds the
-        // one-megabyte budget while a single head range stays far
-        // below it.
-        let mut many_ranges = Vec::new();
-        for sn in 1..=100_000u64 {
-            many_ranges.push(TrackerDeliveryRange {
-                from_sn: sn,
-                to_sn: sn,
-                mode:
-                    ave_core::governance::witnesses_register::TrackerDeliveryMode::Clear,
-            });
-        }
-        let many_offer = ave_core::update::UpdateWitnessOffer {
-            kind: ave_core::update::UpdateSubjectKind::Tracker,
-            sn: 100_000,
-            clear_sn: None,
-            ranges: many_ranges,
-        };
-        let many_probe = NetworkMessage::new(
-            ComunicateInfo {
-                request_id: String::new(),
-                version: 0,
-                receiver: PublicKey::from_str(witness.public_key()).unwrap(),
-                receiver_actor: "/user/node/distributor".to_owned(),
-            },
-            ActorMessage::UpdateOffer { offer: many_offer },
-        );
-        let many_wire = rmp_serde::to_vec(&many_probe).unwrap().len();
-        assert!(
-            many_wire > cap,
-            "the untrimmed suffix must exceed the wire cap ({many_wire} > {cap})"
-        );
-        assert!(
-            head_wire < cap,
-            "the head offer must stay under the wire cap ({head_wire} < {cap})"
         );
     }
     // Global total: after quiescence no more requests may appear and
@@ -12670,6 +12622,294 @@ async fn test_witness_copy_offers_only_head_range() {
         .await
         .unwrap();
     assert_eq!(state.sn, tip, "the copy still converges to the tip");
+
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+/// The real untrimmed suffix exceeds the wire cap while the production
+/// head stays below it. Two genuine template facts establish the
+/// alternating visibility shape; a batch of 99,998 additional spans
+/// mirrors that shape through the production `record_event` handler.
+/// The untrimmed window comes from the same constructor the head offer
+/// uses, queried test-only without `take(1)`; both complete
+/// `NetworkMessage`s share envelope, kind, SN and clear_sn.
+#[test(tokio::test)]
+async fn test_witness_copy_untrimmed_suffix_exceeds_wire_cap() {
+    let idle_sync = Some(TrackerSyncConfig {
+        interval_secs: 3600,
+        ..Default::default()
+    });
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![],
+            always_accept: true,
+            ledger_batch_size: Some(1),
+            tracker_sync: idle_sync,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    // Witness key without a node: window access is computed from
+    // governance, and this fixture never copies anything to it.
+    let w_signer = Ed25519Signer::generate().unwrap();
+    let w_key = ave_common::identity::PublicKey::new(
+        ave_common::identity::keys::DSAlgorithm::Ed25519,
+        w_signer.public_key_bytes(),
+    )
+    .unwrap();
+    let governance_id = create_and_authorize_governance(&owner, vec![]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [{"name": "W", "key": w_key.to_string()}]},
+            "schemas": {"add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0},
+                "viewpoints": ["agua", "basura"],
+            }]},
+            "roles": {
+                "governance": {"add": {"witness": ["W"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "creator": [{
+                            "name": "Owner",
+                            "namespace": [],
+                            "quantity": "infinity",
+                            "witnesses": [
+                                {"name": "W", "viewpoints": ["agua"]},
+                            ],
+                        }],
+                        "issuer": [{"name": "Owner", "namespace": []}],
+                    },
+                }],
+            },
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let (subject_id, ..) =
+        create_subject(&owner, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    // Two genuine template facts, one per viewpoint, establish the
+    // visibility shape mirrored by the seeded suffix.
+    emit_fact_viewpoints(
+        &owner,
+        subject_id.clone(),
+        json!({"ModOne": {"data": 1}}),
+        BTreeSet::from(["agua".to_owned()]),
+        true,
+    )
+    .await
+    .unwrap();
+    // The second genuine fact completes the template; the seeded
+    // spans below mirror these two visibility modes.
+    emit_fact_viewpoints(
+        &owner,
+        subject_id.clone(),
+        json!({"ModOne": {"data": 2}}),
+        BTreeSet::from(["basura".to_owned()]),
+        true,
+    )
+    .await
+    .unwrap();
+    // Pin the genuine spans first: the two real facts must record one
+    // span per viewpoint. The seeded suffix below replays exactly
+    // these values through the same production handler.
+    let (stored_spans, event_spans) = owner
+        .test_get_tracker_visibility(governance_id.clone(), subject_id.clone())
+        .await
+        .expect("visibility must be readable");
+    assert!(
+        stored_spans.iter().any(|(from, to, visibility)| *from == 1
+            && *to == Some(1)
+            && visibility.contains("agua")),
+        "the genuine agua fact must record its span, got {stored_spans:?}"
+    );
+    assert!(
+        stored_spans
+            .iter()
+            .any(|(from, _, visibility)| *from == 2
+                && visibility.contains("basura")),
+        "the genuine basura fact must record its span, got {stored_spans:?}"
+    );
+    assert!(
+        event_spans
+            .iter()
+            .any(|(from, _, visibility)| *from == 1
+                && visibility.contains("agua")),
+        "the genuine agua event must record its span, got {event_spans:?}"
+    );
+    // Seed 99,998 alternating spans in one journaled batch through the
+    // production `record_event` handler, then advance the tip and gov
+    // mapping. This avoids one journal write per span and does not
+    // fabricate delivery ranges: those still come from the real window
+    // constructor and exceed the cap without crossing it on the head.
+    const TOTAL_SN: u64 = 100_000;
+    let gov_version = owner
+        .test_get_gov_version_window(
+            governance_id.clone(),
+            subject_id.clone(),
+            0,
+            2,
+        )
+        .await
+        .expect("gov mapping must be readable")
+        .last()
+        .expect("the genuine facts must leave a gov mapping")
+        .2;
+    let mut spans = Vec::with_capacity((TOTAL_SN - 2) as usize);
+    for sn in 3..=TOTAL_SN {
+        let viewpoint = if sn % 2 == 1 { "agua" } else { "basura" };
+        spans.push((
+            sn,
+            ave_core::model::common::TrackerVisibilityMode::Full,
+            ave_core::model::common::TrackerStoredVisibility::Only(
+                BTreeSet::from([viewpoint.to_owned()]),
+            ),
+            ave_core::model::common::TrackerEventVisibility::Fact(
+                BTreeSet::from([viewpoint.to_owned()]),
+            ),
+        ));
+    }
+    owner
+        .test_record_tracker_visibility_batch(
+            governance_id.clone(),
+            subject_id.clone(),
+            spans,
+            TOTAL_SN,
+        )
+        .await
+        .expect("visibility seeding must land");
+    owner
+        .test_register_sn(
+            governance_id.clone(),
+            subject_id.clone(),
+            gov_version,
+            TOTAL_SN,
+        )
+        .await
+        .expect("gov mapping must extend to the seeded tip");
+    // The register converges through fire-and-forget tells: poll the
+    // real constructor until the full suffix is visible, then judge.
+    // A partial window here would prove scheduling, not the cap.
+    let mut window = None;
+    for _ in 0..300 {
+        let (_, current) = owner
+            .test_query_tracker_window_untrimmed(
+                "/user/node/distributor",
+                subject_id.clone(),
+                w_key.clone(),
+                None,
+            )
+            .await
+            .expect("window must be readable");
+        if let Some((sn, _, _, ranges)) = &current {
+            if *sn >= TOTAL_SN && ranges.len() >= 20_000 {
+                window = current;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let Some((sn, _transfer_sn, clear_sn, ranges)) = window else {
+        panic!("the real window never covered the seeded suffix");
+    };
+    assert_eq!(
+        sn, TOTAL_SN,
+        "the untrimmed window must head at the seeded tip"
+    );
+    assert!(
+        ranges.len() >= 20_000,
+        "the real suffix must carry tens of thousands of ranges, got {}",
+        ranges.len()
+    );
+    assert_eq!(
+        ranges.last().expect("ranges").to_sn,
+        TOTAL_SN,
+        "the real suffix must cover the tip"
+    );
+    // The head comes from the production offer itself, trim
+    // included: only the range count differs from the untrimmed
+    // suffix, never the message identity.
+    let (_, head_window) = owner
+        .test_query_tracker_head_offer(
+            "/user/node/distributor",
+            subject_id.clone(),
+            w_key.clone(),
+            None,
+        )
+        .await
+        .expect("production head offer must be readable");
+    let Some((head_sn, _, head_clear_sn, head_ranges)) = head_window else {
+        panic!("the production worker must build a head offer");
+    };
+    assert_eq!(
+        head_sn, sn,
+        "head and suffix share the tip, got {head_sn} vs {sn}"
+    );
+    assert_eq!(
+        head_clear_sn, clear_sn,
+        "head and suffix share clear_sn, got {head_clear_sn:?} vs {clear_sn:?}"
+    );
+    assert_eq!(
+        head_ranges.len(),
+        1,
+        "the production head ships one range, got {}",
+        head_ranges.len()
+    );
+    let info = ComunicateInfo {
+        request_id: String::new(),
+        version: 0,
+        receiver: PublicKey::from_str(owner.public_key()).unwrap(),
+        receiver_actor: "/user/node/distributor".to_owned(),
+    };
+    let untrimmed_offer = ave_core::update::UpdateWitnessOffer {
+        kind: ave_core::update::UpdateSubjectKind::Tracker,
+        sn,
+        clear_sn,
+        ranges: ranges.clone(),
+    };
+    let head_offer = ave_core::update::UpdateWitnessOffer {
+        kind: ave_core::update::UpdateSubjectKind::Tracker,
+        sn: head_sn,
+        clear_sn: head_clear_sn,
+        ranges: head_ranges,
+    };
+    let cap = ave_network::MAX_APP_MESSAGE_BYTES as usize;
+    let untrimmed_wire = rmp_serde::to_vec(&NetworkMessage::new(
+        info.clone(),
+        ActorMessage::UpdateOffer {
+            offer: untrimmed_offer,
+        },
+    ))
+    .unwrap()
+    .len();
+    let head_wire = rmp_serde::to_vec(&NetworkMessage::new(
+        info,
+        ActorMessage::UpdateOffer { offer: head_offer },
+    ))
+    .unwrap()
+    .len();
+    assert!(
+        untrimmed_wire > cap,
+        "the real untrimmed suffix must exceed the wire cap ({} ranges, {untrimmed_wire} > {cap})",
+        ranges.len()
+    );
+    assert!(
+        head_wire > 0 && head_wire < cap,
+        "the production head must sit strictly inside the cap, got {head_wire} vs suffix {untrimmed_wire} with cap {cap}"
+    );
 
     for node in nodes.iter_mut() {
         node.token.cancel();

@@ -292,10 +292,15 @@ impl Update {
         let info = ComunicateInfo {
             receiver: witness,
             request_id: String::default(),
-            // Generation of the requesting sweep: the receiver
-            // echoes it back on every batch, so the completion can
-            // only stop this round, never a restarted one.
-            version: self.retry_round,
+            // A Request copy never supervises: generation zero marks
+            // an unsupervised copy whose fallback runs directly at
+            // the worker. An Auth sweep propagates its own round so
+            // the completion can only stop this round, never a
+            // restarted one.
+            version: match &self.update_type {
+                UpdateType::Request { .. } => 0,
+                UpdateType::Auth => self.retry_round,
+            },
             receiver_actor: format!(
                 "/user/node/distributor_{}",
                 self.subject_id
@@ -1085,9 +1090,16 @@ impl Handler<Self> for Update {
                                 "Stale completion cannot read local tip"
                             );
                             #[cfg(any(test, feature = "test"))]
-                            crate::model::common::subject::note_stale_read_error(
-                                &self.subject_id.to_string(),
-                            );
+                            if let Some(faults) = ctx.system().get_helper::<
+                                crate::helpers::network::test_faults::SharedFaultRegistry,
+                            >(
+                                "test_faults",
+                            ) && let Ok(mut faults) = faults.lock()
+                            {
+                                faults.note_stale_read_error(
+                                    self.subject_id.to_string(),
+                                );
+                            }
                             return Err(e);
                         }
                     };

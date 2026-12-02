@@ -108,6 +108,13 @@ pub struct DistriWorker {
     /// production never arms it.
     #[cfg(feature = "test")]
     pub(crate) test_modes_fault: std::sync::atomic::AtomicU8,
+    /// Test-only one-shot dead-round record fault: when armed the
+    /// next `NoteDeadSupervisedRound` for the armed generation fails
+    /// instead of recording, so the `ask` from the updater surfaces
+    /// a real error while the worker stays alive. Production never
+    /// arms it. Zero means disarmed; generations start at one.
+    #[cfg(feature = "test")]
+    pub(crate) test_fail_next_note_dead: std::sync::atomic::AtomicU64,
     /// Test-only decode attempts for fragment joins: incremented
     /// before every Borsh decode so a test can prove a bad payload
     /// hash never reached the decoder.
@@ -5042,6 +5049,13 @@ pub enum DistriWorkerMessage {
     /// local to this worker; production never sets it.
     #[cfg(feature = "test")]
     TestFailNextTrackerResolve,
+    /// Test-only fault injection: the next dead-round record for
+    /// the given generation on this worker fails instead of
+    /// recording, so the updater's `ask` surfaces a real error
+    /// while the worker stays alive. One-shot and local to this
+    /// worker; production never sets it.
+    #[cfg(feature = "test")]
+    TestFailNextNoteDead { generation: u64 },
     /// Test-only deferred-store bounds: replaces this worker's
     /// limits (subjects, events and bytes, per subject and global)
     /// so a test can trigger overflow with a handful of events.
@@ -5069,6 +5083,34 @@ pub enum DistriWorkerMessage {
     /// generation number cannot collide. Late batches from the old
     /// incarnation become unknown and stay fail-closed.
     ClearDeadSupervisedRounds { subject_id: DigestIdentifier },
+    /// Test-only snapshot of the bounded dead-round memory, read
+    /// directly from this worker. Proves eviction bounds without
+    /// trusting the record log.
+    #[cfg(feature = "test")]
+    TestSnapshotDeadRounds { snapshot_id: u64 },
+    /// Test-only untrimmed tracker window, read directly from this
+    /// worker through the same production constructor the head offer
+    /// uses, without the `take(1)` trim. Lets a test prove the real
+    /// suffix exceeds the wire cap while the head stays below it.
+    #[cfg(feature = "test")]
+    TestQueryTrackerWindowUntrimmed {
+        snapshot_id: u64,
+        subject_id: DigestIdentifier,
+        sender: PublicKey,
+        actual_sn: Option<u64>,
+    },
+    /// Test-only production head offer, read directly from this
+    /// worker through `build_last_sn_offer` with its `take(1)` trim.
+    /// Lets a test prove the head carries one range with the same
+    /// identity as the untrimmed suffix, and turns the missing-trim
+    /// mutant red with a head wire equal to the over-cap suffix.
+    #[cfg(feature = "test")]
+    TestQueryTrackerHeadOffer {
+        snapshot_id: u64,
+        subject_id: DigestIdentifier,
+        sender: PublicKey,
+        actual_sn: Option<u64>,
+    },
 }
 
 impl Message for DistriWorkerMessage {}
@@ -5352,6 +5394,16 @@ impl Handler<Self> for DistriWorker {
                 );
             }
             #[cfg(feature = "test")]
+            DistriWorkerMessage::TestFailNextNoteDead { generation } => {
+                self.test_fail_next_note_dead
+                    .store(generation, std::sync::atomic::Ordering::SeqCst);
+                debug!(
+                    msg_type = "TestFailNextNoteDead",
+                    generation = generation,
+                    "Armed one-shot dead-round record fault"
+                );
+            }
+            #[cfg(feature = "test")]
             DistriWorkerMessage::TestEvictVerifyCursor { subject_id } => {
                 self.verify_cursors.invalidate(&subject_id);
                 // A true rebuild starts with no incremental state
@@ -5375,6 +5427,31 @@ impl Handler<Self> for DistriWorker {
                 // record wins per generation; the list stays short,
                 // and subjects stay bounded: the oldest subject is
                 // evicted first when full.
+                #[cfg(feature = "test")]
+                {
+                    let armed = self
+                        .test_fail_next_note_dead
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if armed != 0 && armed == generation {
+                        self.test_fail_next_note_dead
+                            .store(0, std::sync::atomic::Ordering::SeqCst);
+                        use crate::helpers::network::test_faults::SharedFaultRegistry;
+                        if let Some(registry) = ctx
+                            .system()
+                            .get_helper::<SharedFaultRegistry>("test_faults")
+                            && let Ok(mut faults) = registry.lock()
+                        {
+                            faults.note_dead_record_failure(
+                                ctx.path().to_string(),
+                                subject_id.to_string(),
+                                generation,
+                            );
+                        }
+                        return Err(ave_actors::ActorError::Functional {
+                            description: "test note dead fault".to_owned(),
+                        });
+                    }
+                }
                 #[cfg(feature = "test")]
                 Self::note_dead_supervised_round(
                     ctx,
@@ -5427,6 +5504,98 @@ impl Handler<Self> for DistriWorker {
                     subject_id = %subject_id,
                     "Cleared dead supervised rounds for new incarnation"
                 );
+            }
+            #[cfg(feature = "test")]
+            DistriWorkerMessage::TestSnapshotDeadRounds { snapshot_id } => {
+                use crate::helpers::network::test_faults::SharedFaultRegistry;
+                let worker = ctx.path().to_string();
+                let mut entries = Vec::new();
+                for (subject, rounds) in self.dead_supervised_rounds.iter() {
+                    for (generation, target) in rounds.iter() {
+                        entries.push((
+                            subject.to_string(),
+                            *generation,
+                            *target,
+                        ));
+                    }
+                }
+                entries.sort();
+                let order: Vec<String> = self
+                    .dead_supervised_round_order
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect();
+                if let Some(registry) = ctx
+                    .system()
+                    .get_helper::<SharedFaultRegistry>("test_faults")
+                    && let Ok(mut faults) = registry.lock()
+                {
+                    faults.note_dead_snapshot(
+                        snapshot_id,
+                        worker,
+                        entries,
+                        order,
+                    );
+                }
+            }
+            #[cfg(feature = "test")]
+            DistriWorkerMessage::TestQueryTrackerWindowUntrimmed {
+                snapshot_id,
+                subject_id,
+                sender,
+                actual_sn,
+            } => {
+                use crate::helpers::network::test_faults::SharedFaultRegistry;
+                let worker = ctx.path().to_string();
+                // Same production constructor the head offer uses,
+                // without the `take(1)` trim: the ranges below are the
+                // real suffix, never a hand-made copy.
+                let window = match get_subject_data(ctx, &subject_id).await {
+                    Ok(Some(data @ SubjectData::Tracker { .. })) => self
+                        .get_tracker_window(
+                            ctx,
+                            &subject_id,
+                            sender,
+                            actual_sn,
+                            &data,
+                        )
+                        .await
+                        .ok(),
+                    _ => None,
+                };
+                if let Some(registry) = ctx
+                    .system()
+                    .get_helper::<SharedFaultRegistry>("test_faults")
+                    && let Ok(mut faults) = registry.lock()
+                {
+                    faults.note_window_snapshot(snapshot_id, worker, window);
+                }
+            }
+            #[cfg(feature = "test")]
+            DistriWorkerMessage::TestQueryTrackerHeadOffer {
+                snapshot_id,
+                subject_id,
+                sender,
+                actual_sn,
+            } => {
+                use crate::helpers::network::test_faults::SharedFaultRegistry;
+                let worker = ctx.path().to_string();
+                // The production head offer itself, trim included: the
+                // ranges below are what a sweep would really ship.
+                let window = self
+                    .build_last_sn_offer(ctx, &subject_id, sender, actual_sn)
+                    .await
+                    .ok()
+                    .map(|offer| {
+                        (offer.sn, None, offer.clear_sn, offer.ranges)
+                    });
+                if let Some(registry) = ctx
+                    .system()
+                    .get_helper::<SharedFaultRegistry>("test_faults")
+                    && let Ok(mut faults) = registry.lock()
+                {
+                    faults.note_window_snapshot(snapshot_id, worker, window);
+                }
             }
         };
 

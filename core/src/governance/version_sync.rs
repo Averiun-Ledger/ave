@@ -703,7 +703,25 @@ impl Handler<Self> for GovernanceVersionSync {
                 sn,
                 generation,
             } => {
-                if self.peer_version(peer.clone(), version, sn, generation) {
+                #[cfg(feature = "test")]
+                let current_round = self.round;
+                let accepted =
+                    self.peer_version(peer.clone(), version, sn, generation);
+                #[cfg(feature = "test")]
+                if let Some(faults) = ctx.system().get_helper::<
+                    crate::helpers::network::test_faults::SharedFaultRegistry,
+                >("test_faults")
+                    && let Ok(mut faults) = faults.lock()
+                {
+                    faults.note_version_answer(
+                        self.governance_id.to_string(),
+                        peer.to_string(),
+                        generation,
+                        current_round,
+                        accepted,
+                    );
+                }
+                if accepted {
                     self.cancel_timeout(ctx);
                     self.round_open = false;
                     // A round with a failed send still completes here

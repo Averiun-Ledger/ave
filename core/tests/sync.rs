@@ -1834,8 +1834,30 @@ async fn sync_stale_generation_never_closes_newer_round() {
     assert_eq!((round, pending), (2, 1), "round 2 opens with B pending");
 
     // Release only V1 while round 2 is open: stale, ignored, the
-    // round stays open and idle stays zero.
+    // round stays open and idle stays zero. The delivery barrier is
+    // the recorded discard entry: the answer reached the actor with
+    // generation 1 against round 2 and was rejected.
     b.test_release_held().await.unwrap();
+    let b_key = PublicKey::from_str(b.public_key()).unwrap();
+    let mut discarded = false;
+    for _ in 0..100 {
+        let entries = a
+            .test_version_answers(governance_id.clone(), b_key.clone(), 1)
+            .await
+            .unwrap();
+        if entries
+            .iter()
+            .any(|(round, accepted)| *round == 2 && !accepted)
+        {
+            discarded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        discarded,
+        "V1 must be delivered and discarded against round 2"
+    );
     for _ in 0..100 {
         let (round, round_open, pending) = a
             .test_version_sync_state(governance_id.clone())
@@ -1852,11 +1874,24 @@ async fn sync_stale_generation_never_closes_newer_round() {
         .unwrap();
     assert_eq!((round, pending), (2, 1), "V1 alone must not close round 2");
     assert!(round_open, "round 2 stays open after stale V1");
+    let stale_entries = a
+        .test_version_answers(governance_id.clone(), b_key.clone(), 1)
+        .await
+        .unwrap();
+    assert!(
+        stale_entries.iter().all(|(_, accepted)| !accepted),
+        "no V1 delivery may be consumed, got {stale_entries:?}"
+    );
     assert_eq!(
         idle_count(&a, &governance_id).await,
         0,
         "stale V1 alone never certifies idle"
     );
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((round, pending), (2, 1));
+        assert_eq!(idle_count(&a, &governance_id).await, 0);
+    }
 
     // The genuine round-2 answer follows and completes the round ahead,
     // so it drives the update without certifying idle.

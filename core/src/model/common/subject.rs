@@ -13,56 +13,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::model::common::{OwnerContext, TrackerParams, TrackerPeers};
 
-#[cfg(any(test, feature = "test"))]
-pub static FAIL_LOCAL_SN_READ_FOR: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(std::collections::HashSet::new())
-});
-
-#[cfg(any(test, feature = "test"))]
-pub fn arm_fail_next_local_sn_read() {
-    // Legacy global arm kept for compatibility; per-subject arm is
-    // preferred to isolate parallel tests.
-    FAIL_LOCAL_SN_READ_FOR
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(String::new());
-}
-
-#[cfg(any(test, feature = "test"))]
-pub fn arm_fail_local_sn_read_for(subject_id: &str) {
-    FAIL_LOCAL_SN_READ_FOR
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(subject_id.to_owned());
-}
-
-#[cfg(any(test, feature = "test"))]
-pub static STALE_READ_ERROR_FOR: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, u64>>,
-> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(std::collections::HashMap::new())
-});
-
-#[cfg(any(test, feature = "test"))]
-pub fn note_stale_read_error(subject_id: &str) {
-    let mut map = STALE_READ_ERROR_FOR
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *map.entry(subject_id.to_owned()).or_insert(0) += 1;
-}
-
-#[cfg(any(test, feature = "test"))]
-pub fn stale_read_error_count(subject_id: &str) -> u64 {
-    STALE_READ_ERROR_FOR
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(subject_id)
-        .copied()
-        .unwrap_or(0)
-}
-
 use crate::{
     approval::persist::{ApprPersist, ApprPersistMessage},
     governance::{
@@ -852,15 +802,17 @@ where
 {
     #[cfg(any(test, feature = "test"))]
     {
-        let fail = FAIL_LOCAL_SN_READ_FOR
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&subject_id.to_string())
-            || FAIL_LOCAL_SN_READ_FOR
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains("");
-        if fail {
+        use std::any::type_name;
+        let reader = type_name::<A>();
+        if let Some(faults) = ctx.system().get_helper::<
+            crate::helpers::network::test_faults::SharedFaultRegistry,
+        >("test_faults")
+            && let Ok(mut faults) = faults.lock()
+            && faults.take_fail_local_sn_read_for(
+                &subject_id.to_string(),
+                reader,
+            )
+        {
             return Err(ActorError::Functional {
                 description: "injected local sn read failure".to_owned(),
             });

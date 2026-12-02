@@ -12,6 +12,7 @@ use ave_common::{
     request::EventRequest,
 };
 
+use super::error::DistributorError;
 use crate::governance::role_register::{RoleDataRegister, SearchRole};
 use crate::governance::{Governance, GovernanceMessage, GovernanceResponse};
 #[cfg(feature = "test")]
@@ -32,9 +33,6 @@ use crate::subject::RequestSubjectData;
 use crate::tracker::{Tracker, TrackerMessage, TrackerResponse};
 use crate::validation::response::ValidationRes;
 use crate::validation::worker::{EventAnchor, check_evaluation};
-use tracing::warn;
-
-use super::error::DistributorError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferSimulationResult {
@@ -809,35 +807,62 @@ impl TransferVerifier {
         }
     }
 
-    /// Test-only aux pre-read barrier: parked while a test applies
-    /// a concurrent same-SN variant, so the late hint is judged
-    /// against the winner. Production never arms it.
+    /// Test-only aux pre-read barrier for one transfer hash on one
+    /// worker: lets a test park exactly the hint under test while a
+    /// concurrent winner flows elsewhere. Production never arms it.
+
+    /// Test-only pre-read gate: the node-level worker is exempt from
+    /// the legacy global pause (it stays free for interleaved valid
+    /// copies), but an explicit per-hash arming parks it as well.
+    /// Per-subject workers honor both the legacy pause and exact
+    /// arming. Production never arms either.
     #[cfg(feature = "test")]
-    fn verify_before_sn_paused(
+    fn verify_before_sn_paused_for_either(
         ctx: &mut ActorContext<super::worker::DistriWorker>,
+        subject_id: &DigestIdentifier,
+        hash: &str,
+        worker: &str,
     ) -> bool {
         ctx.system()
             .get_helper::<SharedFaultRegistry>("test_faults")
             .and_then(|registry| {
-                registry
-                    .lock()
-                    .ok()
-                    .map(|faults| faults.verify_before_sn_paused())
+                registry.lock().ok().map(|faults| {
+                    if worker.ends_with("/distributor") {
+                        faults.verify_before_sn_armed_exact(
+                            &subject_id.to_string(),
+                            hash,
+                            worker,
+                        )
+                    } else {
+                        faults.verify_before_sn_paused_for(
+                            &subject_id.to_string(),
+                            hash,
+                            worker,
+                        )
+                    }
+                })
             })
             .unwrap_or(false)
     }
 
-    /// Test-only aux pre-read barrier hit.
+    /// Test-only identified aux pre-read barrier hit.
     #[cfg(feature = "test")]
-    fn note_verify_before_sn_hold(
+    fn note_verify_before_sn_hold_for(
         ctx: &mut ActorContext<super::worker::DistriWorker>,
+        subject_id: &DigestIdentifier,
+        hash: &str,
+        worker: &str,
     ) {
         if let Some(registry) = ctx
             .system()
             .get_helper::<SharedFaultRegistry>("test_faults")
             && let Ok(mut faults) = registry.lock()
         {
-            faults.note_verify_before_sn_hold();
+            faults.note_verify_before_sn_hold_for(
+                subject_id.to_string(),
+                hash.to_owned(),
+                worker.to_owned(),
+            );
         }
     }
 
@@ -1028,9 +1053,12 @@ impl TransferVerifier {
     /// `lo_sn` is exclusive: events after it up to `hi_sn` come
     /// back. Any failure (missing tracker, failed read) is `None`:
     /// callers fail closed instead of judging on a partial chain.
-    /// The reload runs inside a subject lease: every exit after a
-    /// successful `Up` releases the requester, so a failed resolve
-    /// can never pin `aux-evidence` until reboot.
+    /// The reload runs inside a single subject lease owned by one
+    /// unique requester per execution: concurrent auxiliary reads
+    /// never share an entry, so one finishing read can not stop the
+    /// tracker of another. Every exit after a successful `Up`
+    /// releases the requester, so a failed resolve can never pin a
+    /// fixed entry until reboot.
     async fn load_local_ledger(
         &self,
         ctx: &mut ActorContext<super::worker::DistriWorker>,
@@ -1038,96 +1066,97 @@ impl TransferVerifier {
         lo_sn: Option<u64>,
         hi_sn: u64,
     ) -> Option<Vec<Ledger>> {
+        use std::sync::atomic::Ordering;
+        static NONCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let requester = format!(
+            "aux-evidence:{subject_id}:{}",
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        );
         let path = ave_actors::ActorPath::from(format!(
             "/user/node/subject_manager/{subject_id}"
         ));
-        // An idle tracker is already stopped: only live
-        // requesters keep it running, so reload it for the read
-        // and release the lease right away.
-        let tracker = match ctx
-            .system()
-            .get_actor::<crate::tracker::Tracker>(&path)
-            .await
-        {
-            Ok(tracker) => tracker,
-            Err(_) => {
-                // Test-only one-shot fault: fail the resolve after
-                // a successful Up, proving the lease is released on
-                // that path too. Consumed once, when armed.
-                #[cfg(feature = "test")]
-                let fail_resolve = self
-                    .test_tracker_resolve_fault
-                    .swap(0, std::sync::atomic::Ordering::SeqCst)
-                    != 0;
-                #[cfg(not(feature = "test"))]
-                let fail_resolve = false;
-                let lease =
-                    match crate::model::common::subject::acquire_subject(
-                        ctx,
-                        subject_id,
-                        "aux-evidence".to_owned(),
-                        None,
-                        true,
-                    )
-                    .await
+        let outcome: Result<Option<Vec<Ledger>>, ave_actors::ActorError> =
+            with_subject_up(
+                ctx,
+                subject_id,
+                requester,
+                None,
+                true,
+                async |ctx| {
+                    #[cfg(feature = "test")]
                     {
-                        Ok(lease) => lease,
-                        // Up failed: nothing was registered, so there
-                        // is no lease to release.
-                        Err(_) => return None,
-                    };
-                let loaded = if fail_resolve {
-                    None
-                } else {
-                    match ctx
-                        .system()
-                        .get_actor::<crate::tracker::Tracker>(&path)
-                        .await
-                    {
-                        Err(_) => None,
-                        Ok(tracker) => {
-                            match tracker
-                                .ask(
-                                    crate::tracker::TrackerMessage::GetLedger {
-                                        lo_sn,
-                                        hi_sn,
-                                    },
-                                )
-                                .await
-                            {
-                                Ok(
-                                    crate::tracker::TrackerResponse::Ledger {
-                                        ledger,
-                                        ..
-                                    },
-                                ) => Some(ledger),
-                                _ => None,
+                        use crate::helpers::network::test_faults::SharedFaultRegistry;
+                        let worker = ctx.path().to_string();
+                        let mut noted = false;
+                        loop {
+                            let paused = ctx
+                                .system()
+                                .get_helper::<SharedFaultRegistry>("test_faults")
+                                .and_then(|registry| {
+                                    registry.lock().ok().map(|mut faults| {
+                                        if !noted {
+                                            faults.note_aux_ledger_hold(
+                                                subject_id.to_string(),
+                                                worker.clone(),
+                                            );
+                                            noted = true;
+                                        }
+                                        faults.aux_ledger_paused_for(&worker)
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if !paused {
+                                break;
                             }
+                            tokio::time::sleep(
+                                std::time::Duration::from_millis(100),
+                            )
+                            .await;
                         }
                     }
-                };
-                // A release failure is logged, never confused with
-                // evidence: the verdict below only depends on the
-                // read itself.
-                if let Err(error) = lease.finish(ctx).await {
-                    warn!(
-                        msg_type = "AuxEvidenceReload",
-                        subject_id = %subject_id,
-                        error = %error,
-                        "Failed to release aux-evidence requester",
-                    );
-                }
-                return loaded;
-            }
-        };
-        let fetched = tracker
-            .ask(crate::tracker::TrackerMessage::GetLedger { lo_sn, hi_sn })
+                    // Test-only one-shot fault: fail the resolve after
+                    // a successful `Up`, proving the lease is released
+                    // on that path too. Consumed once, when armed.
+                    #[cfg(feature = "test")]
+                    let fail_resolve = self
+                        .test_tracker_resolve_fault
+                        .swap(0, std::sync::atomic::Ordering::SeqCst)
+                        != 0;
+                    #[cfg(not(feature = "test"))]
+                    let fail_resolve = false;
+                    if fail_resolve {
+                        return Err(ave_actors::ActorError::NotFound {
+                            path: path.clone(),
+                        });
+                    }
+                    let tracker = ctx
+                        .system()
+                        .get_actor::<crate::tracker::Tracker>(&path)
+                        .await?;
+                    match tracker
+                        .ask(
+                            crate::tracker::TrackerMessage::GetLedger {
+                                lo_sn,
+                                hi_sn,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(
+                            crate::tracker::TrackerResponse::Ledger {
+                                ledger,
+                                ..
+                            },
+                        ) => Ok(Some(ledger)),
+                        _ => Ok(None),
+                    }
+                },
+            )
             .await;
-        match fetched {
-            Ok(crate::tracker::TrackerResponse::Ledger { ledger, .. }) => {
-                Some(ledger)
-            }
-            _ => None,
+        match outcome {
+            Ok(loaded) => loaded,
+            Err(_) => None,
         }
     }
 
@@ -1582,14 +1611,26 @@ impl TransferVerifier {
             // Test-only barrier before the local-tip read: lets a
             // test apply a concurrent same-SN variant first, so the
             // late hint is judged against the winner instead of
-            // racing it. Only per-subject workers pause here; the
-            // node-level distributor stays free for the interleaved
-            // valid copy. Production never arms it.
-            if !ctx.path().to_string().ends_with("/distributor") {
+            // racing it. The legacy global pause keeps the node-level
+            // distributor free for interleaved valid copies; an
+            // explicit per-hash arming also parks that worker when a
+            // test needs both readers held. Production never arms it.
+            // Only a matching hold is recorded, so a concurrent
+            // winner can never satisfy another hint's barrier.
+            {
+                let worker = ctx.path().to_string();
+                let hash = transfer_event
+                    .ledger_hash(self.hash)
+                    .map(|digest| digest.to_string())
+                    .unwrap_or_default();
                 let mut noted = false;
-                while Self::verify_before_sn_paused(ctx) {
+                while Self::verify_before_sn_paused_for_either(
+                    ctx, subject_id, &hash, &worker,
+                ) {
                     if !noted {
-                        Self::note_verify_before_sn_hold(ctx);
+                        Self::note_verify_before_sn_hold_for(
+                            ctx, subject_id, &hash, &worker,
+                        );
                         noted = true;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100))

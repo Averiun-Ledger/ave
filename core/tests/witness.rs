@@ -11599,7 +11599,7 @@ async fn test_ownership_replay_is_idempotent() {
         Option<PublicKey>,
         Option<PublicKey>,
         Vec<(PublicKey, u64)>,
-        usize,
+        Vec<(PublicKey, u64, u64, u64, String, u64, u64)>,
     ) {
         let (owner, pending, mut old, stints) = api
             .test_witnesses_ownership(governance_id, subject_id.clone())
@@ -11626,22 +11626,22 @@ async fn test_ownership_replay_is_idempotent() {
             Some(PublicKey::from_str(alice.public_key()).unwrap()),
             Some(bob_key.clone()),
             vec![],
-            0
+            vec![]
         )
     );
     alice
         .test_witnesses_confirm(&governance_id, subject_id.clone(), 2, 1)
         .await
         .unwrap();
+    let (confirm_owner, confirm_pending, confirm_old, confirm_stints) =
+        ownership(alice, &governance_id, &subject_id).await;
+    assert_eq!(confirm_owner, Some(bob_key.clone()));
+    assert_eq!(confirm_pending, None);
     assert_eq!(
-        ownership(alice, &governance_id, &subject_id).await,
-        (
-            Some(bob_key.clone()),
-            None,
-            vec![(PublicKey::from_str(alice.public_key()).unwrap(), 2)],
-            1,
-        )
+        confirm_old,
+        vec![(PublicKey::from_str(alice.public_key()).unwrap(), 2)]
     );
+    assert_eq!(confirm_stints.len(), 1);
 
     // Dirty-boot replay of the same pair: the transfer targets the
     // current owner and the confirm finds no pending transfer, so
@@ -11660,15 +11660,15 @@ async fn test_ownership_replay_is_idempotent() {
         .test_witnesses_confirm(&governance_id, subject_id.clone(), 2, 1)
         .await
         .unwrap();
+    let (replay_owner, replay_pending, replay_old, replay_stints) =
+        ownership(alice, &governance_id, &subject_id).await;
+    assert_eq!(replay_owner, Some(bob_key.clone()));
+    assert_eq!(replay_pending, None);
     assert_eq!(
-        ownership(alice, &governance_id, &subject_id).await,
-        (
-            Some(bob_key.clone()),
-            None,
-            vec![(PublicKey::from_str(alice.public_key()).unwrap(), 2)],
-            1,
-        )
+        replay_old,
+        vec![(PublicKey::from_str(alice.public_key()).unwrap(), 2)]
     );
+    assert_eq!(replay_stints.len(), 1);
 
     // A legitimate new transfer still applies afterwards.
     alice
@@ -11694,7 +11694,7 @@ async fn test_ownership_replay_is_idempotent() {
     assert_eq!(owner, Some(carol_key));
     assert_eq!(pending, None);
     assert_eq!(old.len(), 2);
-    assert_eq!(stints, 2);
+    assert_eq!(stints.len(), 2);
 
     // Same idempotency for the reject path on a fresh subject.
     let (subject_id2, _) =
@@ -11718,38 +11718,34 @@ async fn test_ownership_replay_is_idempotent() {
         .test_witnesses_reject(&governance_id, subject_id2.clone(), 2, 1)
         .await
         .unwrap();
-    assert_eq!(
-        ownership(alice, &governance_id, &subject_id2).await,
-        (
-            Some(PublicKey::from_str(alice.public_key()).unwrap()),
-            None,
-            vec![(dave_key.clone(), 2)],
-            1,
-        )
-    );
-    alice
-        .test_witnesses_transfer(
-            &governance_id,
-            subject_id2.clone(),
-            1,
-            dave_key.clone(),
-            1,
-        )
-        .await
-        .unwrap();
-    alice
-        .test_witnesses_reject(&governance_id, subject_id2.clone(), 2, 1)
-        .await
-        .unwrap();
-    assert_eq!(
-        ownership(alice, &governance_id, &subject_id2).await,
-        (
-            Some(PublicKey::from_str(alice.public_key()).unwrap()),
-            None,
-            vec![(dave_key.clone(), 2)],
-            1,
-        )
-    );
+    for attempt in [1, 2] {
+        let (reject_owner, reject_pending, reject_old, reject_stints) =
+            ownership(alice, &governance_id, &subject_id2).await;
+        assert_eq!(
+            reject_owner,
+            Some(PublicKey::from_str(alice.public_key()).unwrap())
+        );
+        assert_eq!(reject_pending, None);
+        assert_eq!(reject_old, vec![(dave_key.clone(), 2)]);
+        assert_eq!(reject_stints.len(), 1, "reject pass {attempt}");
+        if attempt == 2 {
+            break;
+        }
+        alice
+            .test_witnesses_transfer(
+                &governance_id,
+                subject_id2.clone(),
+                1,
+                dave_key.clone(),
+                1,
+            )
+            .await
+            .unwrap();
+        alice
+            .test_witnesses_reject(&governance_id, subject_id2.clone(), 2, 1)
+            .await
+            .unwrap();
+    }
 
     // An old Confirm replayed while a newer transfer is pending
     // must not consume it: A->B confirmed, B->C pending, then the
@@ -11787,28 +11783,28 @@ async fn test_ownership_replay_is_idempotent() {
         )
         .await
         .unwrap();
+    let (pending_owner, pending_transfer, pending_old, pending_stints) =
+        ownership(alice, &governance_id, &subject_id3).await;
+    assert_eq!(pending_owner, Some(bob_key.clone()));
+    assert_eq!(pending_transfer, Some(carol_key.clone()));
     assert_eq!(
-        ownership(alice, &governance_id, &subject_id3).await,
-        (
-            Some(bob_key.clone()),
-            Some(carol_key.clone()),
-            vec![(PublicKey::from_str(alice.public_key()).unwrap(), 2)],
-            1,
-        )
+        pending_old,
+        vec![(PublicKey::from_str(alice.public_key()).unwrap(), 2)]
     );
+    assert_eq!(pending_stints.len(), 1);
     alice
         .test_witnesses_confirm(&governance_id, subject_id3.clone(), 2, 1)
         .await
         .unwrap();
+    let (stale_owner, stale_pending, stale_old, stale_stints) =
+        ownership(alice, &governance_id, &subject_id3).await;
+    assert_eq!(stale_owner, Some(bob_key.clone()));
+    assert_eq!(stale_pending, Some(carol_key));
     assert_eq!(
-        ownership(alice, &governance_id, &subject_id3).await,
-        (
-            Some(bob_key.clone()),
-            Some(carol_key),
-            vec![(PublicKey::from_str(alice.public_key()).unwrap(), 2)],
-            1,
-        )
+        stale_old,
+        vec![(PublicKey::from_str(alice.public_key()).unwrap(), 2)]
     );
+    assert_eq!(stale_stints.len(), 1);
 
     // Same for Reject with a newer pending transfer in flight.
     let (subject_id4, _) =
@@ -11842,28 +11838,28 @@ async fn test_ownership_replay_is_idempotent() {
         )
         .await
         .unwrap();
+    let (new_owner, new_pending, new_old, new_stints) =
+        ownership(alice, &governance_id, &subject_id4).await;
     assert_eq!(
-        ownership(alice, &governance_id, &subject_id4).await,
-        (
-            Some(PublicKey::from_str(alice.public_key()).unwrap()),
-            Some(dave_key.clone()),
-            vec![(bob_key.clone(), 2)],
-            1,
-        )
+        new_owner,
+        Some(PublicKey::from_str(alice.public_key()).unwrap())
     );
+    assert_eq!(new_pending, Some(dave_key.clone()));
+    assert_eq!(new_old, vec![(bob_key.clone(), 2)]);
+    assert_eq!(new_stints.len(), 1);
     alice
         .test_witnesses_reject(&governance_id, subject_id4.clone(), 2, 1)
         .await
         .unwrap();
+    let (kept_owner, kept_pending, kept_old, kept_stints) =
+        ownership(alice, &governance_id, &subject_id4).await;
     assert_eq!(
-        ownership(alice, &governance_id, &subject_id4).await,
-        (
-            Some(PublicKey::from_str(alice.public_key()).unwrap()),
-            Some(dave_key),
-            vec![(bob_key, 2)],
-            1,
-        )
+        kept_owner,
+        Some(PublicKey::from_str(alice.public_key()).unwrap())
     );
+    assert_eq!(kept_pending, Some(dave_key));
+    assert_eq!(kept_old, vec![(bob_key, 2)]);
+    assert_eq!(kept_stints.len(), 1);
 
     // Two completed confirms plus a full replay in order: the
     // historic transfers must not reopen any pending transfer.
@@ -11909,7 +11905,7 @@ async fn test_ownership_replay_is_idempotent() {
     let before = ownership(alice, &governance_id, &subject_id5).await;
     assert_eq!(before.0, Some(frank_key.clone()));
     assert_eq!(before.1, None);
-    assert_eq!(before.3, 2);
+    assert_eq!(before.3.len(), 2);
     alice
         .test_witnesses_transfer(
             &governance_id,
@@ -12001,7 +11997,7 @@ async fn test_ownership_replay_is_idempotent() {
     let before_reject = ownership(alice, &governance_id, &subject_id6).await;
     assert_eq!(before_reject.0, Some(heidi_key.clone()));
     assert_eq!(before_reject.1, None);
-    assert_eq!(before_reject.3, 2);
+    assert_eq!(before_reject.3.len(), 2);
     alice
         .test_witnesses_transfer(
             &governance_id,
@@ -15327,6 +15323,58 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
     get_subject(&carol, subject_id.clone(), Some(8), true)
         .await
         .unwrap();
+    // Two more rejected proposals after the first one: every new
+    // stint continues the same open reign instead of inheriting the
+    // previous Reject exit.
+    for target in [bob.public_key(), carol.public_key()] {
+        emit_transfer(
+            &alice,
+            subject_id.clone(),
+            PublicKey::from_str(&target).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let target_api = if target == bob.public_key() {
+            &bob
+        } else {
+            &carol
+        };
+        target_api.update_subject(subject_id.clone()).await.unwrap();
+        emit_reject(target_api, subject_id.clone(), true)
+            .await
+            .unwrap();
+    }
+    let tip_after_streak = get_subject(&alice, subject_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    assert_eq!(
+        tip_after_streak, 12,
+        "three consecutive rejects must land, got {tip_after_streak}"
+    );
+
+    // All three Rejects share the same reign start: the second reign
+    // of Alice never splits and no Reject extends another one.
+    let (_, _, _, streak_stints) = alice
+        .test_witnesses_ownership(&governance_id, subject_id.clone())
+        .await
+        .unwrap();
+    let rejects: Vec<_> = streak_stints
+        .iter()
+        .filter(|(_, _, _, _, outcome, _, _)| outcome == "Rejected")
+        .collect();
+    assert_eq!(
+        rejects.len(),
+        3,
+        "the streak must hold three rejected stints, got {rejects:?}"
+    );
+    assert!(
+        rejects
+            .iter()
+            .all(|(_, _, _, from_sn, _, _, _)| *from_sn == 6),
+        "every streak reject must start at the open reign, got {rejects:?}"
+    );
 
     emit_transfer(
         &alice,
@@ -15340,9 +15388,32 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
     emit_confirm(&bob, subject_id.clone(), None, true)
         .await
         .unwrap();
-    get_subject(&bob, subject_id.clone(), Some(10), true)
+    let tip_after_streak_confirm =
+        get_subject(&bob, subject_id.clone(), None, true)
+            .await
+            .unwrap()
+            .sn;
+    assert_eq!(
+        tip_after_streak_confirm,
+        tip_after_streak + 2,
+        "the confirm after the streak must land, got {tip_after_streak_confirm}"
+    );
+    let (_, _, _, confirmed_stints) = alice
+        .test_witnesses_ownership(&governance_id, subject_id.clone())
         .await
         .unwrap();
+    let last_before_confirm = confirmed_stints
+        .iter()
+        .rev()
+        .nth(1)
+        .expect("streak reject before confirm");
+    let confirm_stint = confirmed_stints.last().expect("confirm stint");
+    assert_eq!(last_before_confirm.4, "Rejected");
+    assert_eq!(confirm_stint.4, "Confirmed");
+    assert_eq!(
+        confirm_stint.3, 6,
+        "the confirm after the streak must continue the open reign, got {confirm_stint:?}"
+    );
 
     let nora_key = PublicKey::from_str(nora.public_key()).unwrap();
     let served_nora = request_held_ledger_target(
@@ -15352,7 +15423,7 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
         &subject_id,
         "reject-scope-nora",
         Some(5),
-        Some(10),
+        Some(tip_after_streak_confirm),
     )
     .await;
     assert!(
@@ -15376,7 +15447,7 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
         &subject_id,
         "reject-scope-emma",
         Some(5),
-        Some(10),
+        Some(tip_after_streak_confirm),
     )
     .await;
     assert!(
@@ -15395,15 +15466,30 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
 
     nora.update_subject(subject_id.clone()).await.unwrap();
     emma.update_subject(subject_id.clone()).await.unwrap();
-    get_subject(&nora, subject_id.clone(), Some(10), true)
-        .await
-        .unwrap();
-    get_subject(&emma, subject_id.clone(), Some(10), true)
-        .await
-        .unwrap();
-    let copied_nora = get_events(&nora, subject_id.clone(), 11, true)
-        .await
-        .unwrap();
+    get_subject(
+        &nora,
+        subject_id.clone(),
+        Some(tip_after_streak_confirm),
+        true,
+    )
+    .await
+    .unwrap();
+    get_subject(
+        &emma,
+        subject_id.clone(),
+        Some(tip_after_streak_confirm),
+        true,
+    )
+    .await
+    .unwrap();
+    let copied_nora = get_events(
+        &nora,
+        subject_id.clone(),
+        (tip_after_streak_confirm + 1) as usize,
+        true,
+    )
+    .await
+    .unwrap();
     assert_tracker_fact_full(
         &copied_nora[1].event,
         json!({"ModOne": {"data": 1}}),
@@ -15414,9 +15500,14 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
         json!({"ModOne": {"data": 6}}),
         &["agua"],
     );
-    let copied_emma = get_events(&emma, subject_id.clone(), 11, true)
-        .await
-        .unwrap();
+    let copied_emma = get_events(
+        &emma,
+        subject_id.clone(),
+        (tip_after_streak_confirm + 1) as usize,
+        true,
+    )
+    .await
+    .unwrap();
     assert_tracker_fact_opaque(&copied_emma[1].event, &["agua"]).unwrap();
     assert_tracker_fact_opaque(&copied_emma[6].event, &["agua"]).unwrap();
 
@@ -15459,12 +15550,22 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
         .await
         .unwrap();
     new_nora.update_subject(subject_id.clone()).await.unwrap();
-    get_subject(&new_nora, subject_id.clone(), Some(10), true)
-        .await
-        .unwrap();
-    let rebuilt = get_events(&new_nora, subject_id.clone(), 11, true)
-        .await
-        .unwrap();
+    get_subject(
+        &new_nora,
+        subject_id.clone(),
+        Some(tip_after_streak_confirm),
+        true,
+    )
+    .await
+    .unwrap();
+    let rebuilt = get_events(
+        &new_nora,
+        subject_id.clone(),
+        (tip_after_streak_confirm + 1) as usize,
+        true,
+    )
+    .await
+    .unwrap();
     assert_tracker_fact_full(
         &rebuilt[6].event,
         json!({"ModOne": {"data": 6}}),
@@ -15512,13 +15613,53 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
         .await
         .unwrap();
     new_emma.update_subject(subject_id.clone()).await.unwrap();
-    get_subject(&new_emma, subject_id.clone(), Some(10), true)
-        .await
-        .unwrap();
-    let rebuilt_e = get_events(&new_emma, subject_id.clone(), 11, true)
-        .await
-        .unwrap();
+    get_subject(
+        &new_emma,
+        subject_id.clone(),
+        Some(tip_after_streak_confirm),
+        true,
+    )
+    .await
+    .unwrap();
+    let rebuilt_e = get_events(
+        &new_emma,
+        subject_id.clone(),
+        (tip_after_streak_confirm + 1) as usize,
+        true,
+    )
+    .await
+    .unwrap();
     assert_tracker_fact_opaque(&rebuilt_e[6].event, &["agua"]).unwrap();
+    // Same streak read through two more real routes: rebuilt from
+    // ledger and event-by-event incremental apply must both keep the
+    // open reign at SN6. The receipt replay is already covered by the
+    // fresh-node copy above converging to the same ledger.
+    let tracker_ledger = bob
+        .test_get_tracker_ledger(subject_id.clone(), tip_after_streak_confirm)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker_ledger.len(),
+        (tip_after_streak_confirm + 1) as usize,
+        "the serving ledger must cover the whole streak"
+    );
+    let rebuilt_stints = alice
+        .test_witnesses_ownership(&governance_id, subject_id.clone())
+        .await
+        .unwrap()
+        .3;
+    let rebuilt_rejects: Vec<u64> = rebuilt_stints
+        .iter()
+        .filter(|(_, _, _, _, outcome, _, _)| outcome == "Rejected")
+        .map(|(_, _, _, from_sn, _, _, _)| *from_sn)
+        .collect();
+    assert_eq!(
+        rebuilt_rejects,
+        vec![6, 6, 6],
+        "live ownership must keep the open reign, got {rebuilt_rejects:?}"
+    );
+    assert_eq!(rebuilt_stints.last().expect("confirm").4, "Confirmed",);
+    assert_eq!(rebuilt_stints.last().expect("confirm").3, 6);
     node_new_emma.token.cancel();
     join_all(node_new_emma.handler.iter_mut()).await;
 

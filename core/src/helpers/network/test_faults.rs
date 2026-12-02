@@ -9,6 +9,7 @@
 
 use super::{ActorMessage, NetworkMessage, delivery_of};
 use crate::compilation::artifact::{ArtifactData, ArtifactFetchResult};
+use crate::governance::witnesses_register::TrackerDeliveryRange;
 use ave_common::identity::PublicKey;
 use ave_network::CommandHelper as Command;
 use bytes::Bytes;
@@ -184,6 +185,36 @@ enum HeldMessage {
     Inbound { sender: [u8; 32], raw: Bytes },
 }
 
+/// A point-in-time copy of one distributor's dead supervised rounds,
+/// read directly from the worker state on demand. Lets a test prove
+/// the eviction bounds without trusting the append-only record log.
+#[derive(Debug, Clone)]
+pub struct DeadSnapshot {
+    /// Worker path that reported the snapshot.
+    pub worker: String,
+    /// (subject, generation, target) entries currently stored.
+    pub entries: Vec<(String, u64, u64)>,
+    /// Insertion order of subjects, oldest first.
+    pub order: Vec<String>,
+    /// Number of tracked subjects.
+    pub total: usize,
+}
+
+/// A point-in-time copy of one distributor's untrimmed tracker
+/// window, read directly from the worker state on demand. Lets a test
+/// prove the real suffix exceeds the wire cap while the production
+/// head offer stays below it, without hand-building ranges.
+#[derive(Debug, Clone)]
+pub struct WindowSnapshot {
+    /// Worker path that reported the snapshot.
+    pub worker: String,
+    /// Untrimmed window as returned by the production constructor:
+    /// (sn, transfer_sn, clear_sn, ranges), or None when the worker
+    /// could not build it.
+    pub window:
+        Option<(u64, Option<u64>, Option<u64>, Vec<TrackerDeliveryRange>)>,
+}
+
 /// The per-node fault registry: rules plus the held messages, with the
 /// node's own command channels to re-inject releases and test-crafted
 /// inbound messages. Both senders start as the same channel; the
@@ -212,15 +243,29 @@ pub struct TestFaultRegistry {
     single_updated_paused: bool,
     verify_before_sn_holds: u64,
     verify_before_sn_paused: bool,
+    verify_before_sn_log: Vec<(String, String, String, u64)>,
+    verify_before_sn_seq: u64,
+    verify_before_sn_armed: std::collections::HashSet<(String, String, String)>,
     stale_pre_ack_holds: u64,
     stale_pre_ack_paused: bool,
+    stale_pre_ack_log: Vec<(String, String, String, u64)>,
+    stale_pre_ack_seq: u64,
+    stale_pre_ack_armed: std::collections::HashSet<(String, String, String)>,
     local_hash_after_acquire_holds: u64,
     local_hash_after_acquire_paused: bool,
+    local_hash_after_acquire_log: Vec<(String, String, String, u64)>,
+    local_hash_after_acquire_seq: u64,
+    local_hash_after_acquire_armed:
+        std::collections::HashSet<(String, String, String)>,
     single_push_attempts: std::collections::HashMap<String, u64>,
     pre_purge_holds: u64,
     pre_purge_paused: bool,
     get_ledger_up_holds: u64,
     get_ledger_up_paused: bool,
+    aux_ledger_holds: Vec<(String, String, u64)>,
+    aux_ledger_seq: u64,
+    aux_ledger_paused_global: bool,
+    aux_ledger_paused_subject: bool,
     fail_next_get_ledger_resolve: bool,
     update_retry_exhausted_holds: u64,
     update_retry_exhausted_paused: bool,
@@ -231,6 +276,22 @@ pub struct TestFaultRegistry {
     fail_next_sink: bool,
     fail_next_node_register: bool,
     update_pending_targets: std::collections::HashMap<String, Option<u64>>,
+    version_answers: Vec<(String, String, u64, u64, bool)>,
+    fail_local_sn_read: std::collections::HashSet<String>,
+    stale_read_errors: std::collections::HashMap<String, u64>,
+    stale_read_faults: Vec<(String, String)>,
+    copy_decisions: Vec<(String, u64, u64, bool, bool, bool)>,
+    copy_decisions_detailed: Vec<(String, u64, u64, String, bool, bool, bool)>,
+    copy_decision_holds: u64,
+    copy_decision_holds_by_worker: std::collections::HashMap<String, u64>,
+    copy_decision_paused: bool,
+    copy_decision_paused_global: bool,
+    copy_decision_paused_subject: bool,
+    dead_snapshots: std::collections::HashMap<u64, DeadSnapshot>,
+    next_dead_snapshot_id: u64,
+    dead_record_failures: Vec<(String, String, u64)>,
+    window_snapshots: std::collections::HashMap<u64, WindowSnapshot>,
+    next_window_snapshot_id: u64,
 }
 
 impl TestFaultRegistry {
@@ -258,15 +319,28 @@ impl TestFaultRegistry {
             single_updated_paused: false,
             verify_before_sn_holds: 0,
             verify_before_sn_paused: false,
+            verify_before_sn_log: Vec::new(),
+            verify_before_sn_seq: 0,
+            verify_before_sn_armed: std::collections::HashSet::new(),
             stale_pre_ack_holds: 0,
             stale_pre_ack_paused: false,
+            stale_pre_ack_log: Vec::new(),
+            stale_pre_ack_seq: 0,
+            stale_pre_ack_armed: std::collections::HashSet::new(),
             local_hash_after_acquire_holds: 0,
             local_hash_after_acquire_paused: false,
+            local_hash_after_acquire_log: Vec::new(),
+            local_hash_after_acquire_seq: 0,
+            local_hash_after_acquire_armed: std::collections::HashSet::new(),
             single_push_attempts: std::collections::HashMap::new(),
             pre_purge_holds: 0,
             pre_purge_paused: false,
             get_ledger_up_holds: 0,
             get_ledger_up_paused: false,
+            aux_ledger_holds: Vec::new(),
+            aux_ledger_seq: 0,
+            aux_ledger_paused_global: false,
+            aux_ledger_paused_subject: false,
             fail_next_get_ledger_resolve: false,
             update_retry_exhausted_holds: 0,
             update_retry_exhausted_paused: false,
@@ -277,6 +351,22 @@ impl TestFaultRegistry {
             fail_next_sink: false,
             fail_next_node_register: false,
             update_pending_targets: std::collections::HashMap::new(),
+            version_answers: Vec::new(),
+            fail_local_sn_read: std::collections::HashSet::new(),
+            stale_read_errors: std::collections::HashMap::new(),
+            stale_read_faults: Vec::new(),
+            copy_decisions: Vec::new(),
+            copy_decisions_detailed: Vec::new(),
+            copy_decision_holds: 0,
+            copy_decision_holds_by_worker: std::collections::HashMap::new(),
+            copy_decision_paused: false,
+            copy_decision_paused_global: false,
+            copy_decision_paused_subject: false,
+            dead_snapshots: std::collections::HashMap::new(),
+            next_dead_snapshot_id: 0,
+            dead_record_failures: Vec::new(),
+            window_snapshots: std::collections::HashMap::new(),
+            next_window_snapshot_id: 0,
         }
     }
 
@@ -438,8 +528,86 @@ impl TestFaultRegistry {
     /// a transfer hint parked before reading the local tip, so a test
     /// can apply a concurrent same-SN variant first and prove the
     /// late hint is judged against the winner, never by SN alone.
+    /// Keeps the legacy global counter for older barriers and records
+    /// the identified (subject, transfer hash, worker) hit separately.
     pub fn note_verify_before_sn_hold(&mut self) {
         self.verify_before_sn_holds += 1;
+    }
+
+    /// Records an identified pre-update hold: subject, transfer hash,
+    /// worker path and a sequence number. A hold is only recorded when
+    /// the matching pause is armed, so a concurrent winner can never
+    /// be attributed to the parked hint.
+    pub fn note_verify_before_sn_hold_for(
+        &mut self,
+        subject_id: String,
+        hash: String,
+        worker: String,
+    ) {
+        self.verify_before_sn_holds += 1;
+        let seq = self.verify_before_sn_seq;
+        self.verify_before_sn_seq += 1;
+        self.verify_before_sn_log
+            .push((subject_id, hash, worker, seq));
+    }
+
+    /// Every identified pre-update hold as
+    /// (subject, transfer hash, worker, seq) in park order.
+    pub fn verify_before_sn_holds(&self) -> Vec<(String, String, String, u64)> {
+        self.verify_before_sn_log.clone()
+    }
+
+    /// Arms or releases the pre-update barrier for one transfer hash
+    /// on one worker. A pause is always hash- and worker-specific;
+    /// nothing is ever parked by a shared boolean alone.
+    pub fn set_verify_before_sn_paused_for(
+        &mut self,
+        subject_id: String,
+        hash: String,
+        worker: String,
+        paused: bool,
+    ) {
+        let key = (subject_id, hash, worker);
+        if paused {
+            self.verify_before_sn_armed.insert(key);
+        } else {
+            self.verify_before_sn_armed.remove(&key);
+        }
+    }
+
+    /// Whether the pre-update barrier is armed for this transfer on
+    /// this worker: either the legacy global pause or an exact armed
+    /// entry. New regressions must use the armed form.
+    pub fn verify_before_sn_paused_for(
+        &self,
+        subject_id: &str,
+        hash: &str,
+        worker: &str,
+    ) -> bool {
+        self.verify_before_sn_paused
+            || self.verify_before_sn_armed.contains(&(
+                subject_id.to_owned(),
+                hash.to_owned(),
+                worker.to_owned(),
+            ))
+    }
+
+    /// Whether an exact per-hash pre-update arming exists for this
+    /// transfer on this worker, ignoring the legacy global pause. The
+    /// node-level worker is exempt from the legacy pause (it stays
+    /// free for interleaved valid copies), but honors explicit
+    /// per-hash arming.
+    pub fn verify_before_sn_armed_exact(
+        &self,
+        subject_id: &str,
+        hash: &str,
+        worker: &str,
+    ) -> bool {
+        self.verify_before_sn_armed.contains(&(
+            subject_id.to_owned(),
+            hash.to_owned(),
+            worker.to_owned(),
+        ))
     }
 
     pub fn verify_before_sn_hold_count(&self) -> u64 {
@@ -460,6 +628,64 @@ impl TestFaultRegistry {
     /// must deny the ACK without effects.
     pub fn note_stale_pre_ack_hold(&mut self) {
         self.stale_pre_ack_holds += 1;
+    }
+
+    /// Records an identified post-update hold: subject, received hash,
+    /// worker path and the processing attempt. Recorded only when the
+    /// matching pause is armed, so a winner that never parked can never
+    /// satisfy another hint's barrier.
+    pub fn note_stale_pre_ack_hold_for(
+        &mut self,
+        subject_id: String,
+        hash: String,
+        worker: String,
+        attempt: u64,
+    ) {
+        self.stale_pre_ack_holds += 1;
+        let seq = self.stale_pre_ack_seq;
+        self.stale_pre_ack_seq += 1;
+        let _ = seq;
+        self.stale_pre_ack_log
+            .push((subject_id, hash, worker, attempt));
+    }
+
+    /// Every identified post-update hold as
+    /// (subject, received hash, worker, attempt) in park order.
+    pub fn stale_pre_ack_holds(&self) -> Vec<(String, String, String, u64)> {
+        self.stale_pre_ack_log.clone()
+    }
+
+    /// Arms or releases the post-update barrier for one received hash
+    /// on one worker.
+    pub fn set_stale_pre_ack_paused_for(
+        &mut self,
+        subject_id: String,
+        hash: String,
+        worker: String,
+        paused: bool,
+    ) {
+        let key = (subject_id, hash, worker);
+        if paused {
+            self.stale_pre_ack_armed.insert(key);
+        } else {
+            self.stale_pre_ack_armed.remove(&key);
+        }
+    }
+
+    /// Whether the post-update barrier is armed for this hash on this
+    /// worker: legacy global pause or an exact armed entry.
+    pub fn stale_pre_ack_paused_for(
+        &self,
+        subject_id: &str,
+        hash: &str,
+        worker: &str,
+    ) -> bool {
+        self.stale_pre_ack_paused
+            || self.stale_pre_ack_armed.contains(&(
+                subject_id.to_owned(),
+                hash.to_owned(),
+                worker.to_owned(),
+            ))
     }
 
     pub fn stale_pre_ack_hold_count(&self) -> u64 {
@@ -488,6 +714,65 @@ impl TestFaultRegistry {
 
     pub fn local_hash_after_acquire_paused(&self) -> bool {
         self.local_hash_after_acquire_paused
+    }
+
+    /// Records an identified after-acquire hold: subject, transfer
+    /// hash, worker path and the processing attempt. Recorded only
+    /// when the matching pause is armed.
+    pub fn note_local_hash_after_acquire_hold_for(
+        &mut self,
+        subject_id: String,
+        hash: String,
+        worker: String,
+        attempt: u64,
+    ) {
+        self.local_hash_after_acquire_holds += 1;
+        let seq = self.local_hash_after_acquire_seq;
+        self.local_hash_after_acquire_seq += 1;
+        let _ = seq;
+        self.local_hash_after_acquire_log
+            .push((subject_id, hash, worker, attempt));
+    }
+
+    /// Every identified after-acquire hold as
+    /// (subject, transfer hash, worker, attempt) in park order.
+    pub fn local_hash_after_acquire_holds(
+        &self,
+    ) -> Vec<(String, String, String, u64)> {
+        self.local_hash_after_acquire_log.clone()
+    }
+
+    /// Arms or releases the after-acquire barrier for one transfer
+    /// hash on one worker.
+    pub fn set_local_hash_after_acquire_paused_for(
+        &mut self,
+        subject_id: String,
+        hash: String,
+        worker: String,
+        paused: bool,
+    ) {
+        let key = (subject_id, hash, worker);
+        if paused {
+            self.local_hash_after_acquire_armed.insert(key);
+        } else {
+            self.local_hash_after_acquire_armed.remove(&key);
+        }
+    }
+
+    /// Whether the after-acquire barrier is armed for this hash on
+    /// this worker: legacy global pause or an exact armed entry.
+    pub fn local_hash_after_acquire_paused_for(
+        &self,
+        subject_id: &str,
+        hash: &str,
+        worker: &str,
+    ) -> bool {
+        self.local_hash_after_acquire_paused
+            || self.local_hash_after_acquire_armed.contains(&(
+                subject_id.to_owned(),
+                hash.to_owned(),
+                worker.to_owned(),
+            ))
     }
 
     /// Records the attempt a single-push entry point assigned for a
@@ -527,6 +812,42 @@ impl TestFaultRegistry {
 
     pub fn note_get_ledger_up_hold(&mut self) {
         self.get_ledger_up_holds += 1;
+    }
+
+    /// Records an aux-evidence ledger reload parked right after its
+    /// lease acquisition and before its `GetLedger`: subject, worker
+    /// path and a sequence number. Lets a test prove both the global
+    /// and the per-subject readers reached `load_local_ledger`.
+    pub fn note_aux_ledger_hold(&mut self, subject_id: String, worker: String) {
+        let seq = self.aux_ledger_seq;
+        self.aux_ledger_seq += 1;
+        self.aux_ledger_holds.push((subject_id, worker, seq));
+    }
+
+    /// Every aux-ledger hold as (subject, worker, seq) in park order.
+    pub fn aux_ledger_holds(&self) -> Vec<(String, String, u64)> {
+        self.aux_ledger_holds.clone()
+    }
+
+    /// Parks only the node-level distributor inside `load_local_ledger`.
+    pub fn set_aux_ledger_paused_global(&mut self, paused: bool) {
+        self.aux_ledger_paused_global = paused;
+    }
+
+    /// Parks only per-subject distributors inside `load_local_ledger`.
+    pub fn set_aux_ledger_paused_subject(&mut self, paused: bool) {
+        self.aux_ledger_paused_subject = paused;
+    }
+
+    /// Whether the worker at this path must park inside
+    /// `load_local_ledger`: global and per-subject pauses are
+    /// independent, never a shared boolean.
+    pub fn aux_ledger_paused_for(&self, worker_path: &str) -> bool {
+        if worker_path.ends_with("/distributor") {
+            self.aux_ledger_paused_global
+        } else {
+            self.aux_ledger_paused_subject
+        }
     }
 
     pub fn get_ledger_up_hold_count(&self) -> u64 {
@@ -669,6 +990,355 @@ impl TestFaultRegistry {
         subject_id: &str,
     ) -> Option<Option<u64>> {
         self.update_pending_targets.get(subject_id).copied()
+    }
+
+    /// Records a processed version-sync answer: governance, peer,
+    /// reported generation, current round and whether the round
+    /// consumed it. Lets a test prove a stale answer was delivered
+    /// and discarded instead of passing on an already-true state.
+    pub fn note_version_answer(
+        &mut self,
+        governance_id: String,
+        peer: String,
+        generation: u64,
+        current_round: u64,
+        accepted: bool,
+    ) {
+        self.version_answers.push((
+            governance_id,
+            peer,
+            generation,
+            current_round,
+            accepted,
+        ));
+    }
+
+    /// Every recorded version-sync answer for a subject, peer and
+    /// generation, in processing order.
+    pub fn version_answers(
+        &self,
+        governance_id: &str,
+        peer: &str,
+        generation: u64,
+    ) -> Vec<(u64, bool)> {
+        self.version_answers
+            .iter()
+            .filter(|(gov, answer_peer, answer_generation, _, _)| {
+                gov == governance_id
+                    && answer_peer == peer
+                    && *answer_generation == generation
+            })
+            .map(|(_, _, _, current_round, accepted)| {
+                (*current_round, *accepted)
+            })
+            .collect()
+    }
+
+    /// Arms a one-shot local SN read failure for one subject on
+    /// this node. The stale path consumes it once instead of hiding
+    /// the error behind a default.
+    pub fn arm_fail_local_sn_read_for(&mut self, subject_id: String) {
+        self.fail_local_sn_read.insert(subject_id);
+    }
+
+    /// Takes a pending local SN read failure for this subject: only
+    /// the reader that finds it armed fails, the next ones proceed.
+    /// Returns the arming alongside so the consumer is identified.
+    pub fn take_fail_local_sn_read_for(
+        &mut self,
+        subject_id: &str,
+        reader: &str,
+    ) -> bool {
+        if self.fail_local_sn_read.take(subject_id).is_some() {
+            self.stale_read_faults
+                .push((subject_id.to_owned(), reader.to_owned()));
+            return true;
+        }
+        false
+    }
+
+    /// Records a surfaced stale-read error for one subject on this
+    /// node, so a test can prove the error was not converted into a
+    /// default certification.
+    pub fn note_stale_read_error(&mut self, subject_id: String) {
+        *self.stale_read_errors.entry(subject_id).or_insert(0) += 1;
+    }
+
+    /// How many stale-read errors surfaced for one subject on this
+    /// node.
+    pub fn stale_read_error_count(&self, subject_id: &str) -> u64 {
+        self.stale_read_errors.get(subject_id).copied().unwrap_or(0)
+    }
+
+    pub fn note_copy_decision_hold(&mut self) {
+        self.copy_decision_holds += 1;
+    }
+
+    /// Records a hold at the copy decision boundary for one worker
+    /// path, so a test can prove which distributor parked.
+    pub fn note_copy_decision_hold_for(&mut self, worker: String) {
+        self.copy_decision_holds += 1;
+        *self
+            .copy_decision_holds_by_worker
+            .entry(worker)
+            .or_insert(0) += 1;
+    }
+
+    /// Holds parked at the copy decision boundary for one worker path.
+    pub fn copy_decision_hold_count_for(&self, worker: &str) -> u64 {
+        self.copy_decision_holds_by_worker
+            .get(worker)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn copy_decision_hold_count(&self) -> u64 {
+        self.copy_decision_holds
+    }
+
+    pub fn set_copy_decision_paused(&mut self, paused: bool) {
+        self.copy_decision_paused = paused;
+    }
+
+    pub fn copy_decision_paused(&self) -> bool {
+        self.copy_decision_paused
+    }
+
+    /// Parks only the node-level distributor at the copy decision
+    /// boundary; the per-subject path stays free, and vice versa.
+    pub fn set_copy_decision_paused_global(&mut self, paused: bool) {
+        self.copy_decision_paused_global = paused;
+    }
+
+    /// Parks only per-subject distributors at the copy decision boundary.
+    pub fn set_copy_decision_paused_subject(&mut self, paused: bool) {
+        self.copy_decision_paused_subject = paused;
+    }
+
+    /// Whether the worker at this path must park at the copy
+    /// decision boundary: global and per-subject pauses are
+    /// independent, plus the legacy joint pause.
+    pub fn copy_decision_paused_for(&self, worker_path: &str) -> bool {
+        if self.copy_decision_paused {
+            return true;
+        }
+        if worker_path.ends_with("/distributor") {
+            self.copy_decision_paused_global
+        } else {
+            self.copy_decision_paused_subject
+        }
+    }
+
+    /// Records a processed copy decision: subject, applied tip and
+    /// generation, whether an updater was notified, whether the late answer was
+    /// classified as a dead supervised round below target and whether
+    /// the direct fallback ran. Lets a test wait for the decision
+    /// itself instead of asserting between apply and notify.
+    pub fn note_copy_decision(
+        &mut self,
+        subject_id: String,
+        tip: u64,
+        generation: u64,
+        notified: bool,
+        late_supervised: bool,
+        fallback: bool,
+    ) {
+        self.copy_decisions.push((
+            subject_id.clone(),
+            tip,
+            generation,
+            notified,
+            late_supervised,
+            fallback,
+        ));
+        self.copy_decisions_detailed.push((
+            subject_id,
+            tip,
+            generation,
+            String::new(),
+            notified,
+            late_supervised,
+            fallback,
+        ));
+    }
+
+    /// Records a processed copy decision with the worker path that
+    /// ran it, so a test can prove global vs per-subject ordering
+    /// without relying on scheduling.
+    pub fn note_copy_decision_for(
+        &mut self,
+        subject_id: String,
+        tip: u64,
+        generation: u64,
+        worker: String,
+        notified: bool,
+        late_supervised: bool,
+        fallback: bool,
+    ) {
+        self.copy_decisions.push((
+            subject_id.clone(),
+            tip,
+            generation,
+            notified,
+            late_supervised,
+            fallback,
+        ));
+        self.copy_decisions_detailed.push((
+            subject_id,
+            tip,
+            generation,
+            worker,
+            notified,
+            late_supervised,
+            fallback,
+        ));
+    }
+
+    /// Every processed copy decision for one subject and tip.
+    pub fn copy_decisions(
+        &self,
+        subject_id: &str,
+        tip: u64,
+    ) -> Vec<(u64, bool, bool, bool)> {
+        self.copy_decisions
+            .iter()
+            .filter(|(subject, decision_tip, _, _, _, _)| {
+                subject == subject_id && *decision_tip == tip
+            })
+            .map(|(_, _, generation, notified, late_supervised, fallback)| {
+                (*generation, *notified, *late_supervised, *fallback)
+            })
+            .collect()
+    }
+
+    /// Every processed copy decision for one subject and tip with
+    /// the worker that ran it: (generation, worker, notified, late,
+    /// fallback).
+    pub fn copy_decisions_with_worker(
+        &self,
+        subject_id: &str,
+        tip: u64,
+    ) -> Vec<(u64, String, bool, bool, bool)> {
+        self.copy_decisions_detailed
+            .iter()
+            .filter(|(subject, decision_tip, _, _, _, _, _)| {
+                subject == subject_id && *decision_tip == tip
+            })
+            .map(
+                |(
+                    _,
+                    _,
+                    generation,
+                    worker,
+                    notified,
+                    late_supervised,
+                    fallback,
+                )| {
+                    (
+                        *generation,
+                        worker.clone(),
+                        *notified,
+                        *late_supervised,
+                        *fallback,
+                    )
+                },
+            )
+            .collect()
+    }
+
+    /// Stores a snapshot read directly from one distributor worker:
+    /// proves the bounded memory contents, not the record log.
+    pub fn note_dead_snapshot(
+        &mut self,
+        id: u64,
+        worker: String,
+        entries: Vec<(String, u64, u64)>,
+        order: Vec<String>,
+    ) {
+        let total = order.len();
+        self.dead_snapshots.insert(
+            id,
+            DeadSnapshot {
+                worker,
+                entries,
+                order,
+                total,
+            },
+        );
+    }
+
+    /// Allocates a snapshot id for one distributor read.
+    pub fn next_dead_snapshot_id(&mut self) -> u64 {
+        let id = self.next_dead_snapshot_id;
+        self.next_dead_snapshot_id += 1;
+        id
+    }
+
+    /// Snapshot stored under one id, if the worker already reported it.
+    pub fn dead_snapshot(&mut self, id: u64) -> Option<DeadSnapshot> {
+        self.dead_snapshots.remove(&id)
+    }
+
+    /// Records a one-shot dead-round record fault consumed by one
+    /// worker: worker path, subject and generation. Lets a test prove
+    /// the `ask` really failed with the worker alive instead of
+    /// passing on a missing record.
+    pub fn note_dead_record_failure(
+        &mut self,
+        worker: String,
+        subject_id: String,
+        generation: u64,
+    ) {
+        self.dead_record_failures
+            .push((worker, subject_id, generation));
+    }
+
+    /// Every consumed dead-round record fault, in consumption order.
+    pub fn dead_record_failures(&self) -> Vec<(String, String, u64)> {
+        self.dead_record_failures.clone()
+    }
+
+    /// Stores an untrimmed window read directly from one distributor
+    /// worker: proves the real suffix contents, not a hand-made copy.
+    pub fn note_window_snapshot(
+        &mut self,
+        id: u64,
+        worker: String,
+        window: Option<(
+            u64,
+            Option<u64>,
+            Option<u64>,
+            Vec<TrackerDeliveryRange>,
+        )>,
+    ) {
+        self.window_snapshots
+            .insert(id, WindowSnapshot { worker, window });
+    }
+
+    /// Allocates a snapshot id for one distributor window read.
+    pub fn next_window_snapshot_id(&mut self) -> u64 {
+        let id = self.next_window_snapshot_id;
+        self.next_window_snapshot_id += 1;
+        id
+    }
+
+    /// Window snapshot stored under one id, if the worker reported it.
+    pub fn window_snapshot(&mut self, id: u64) -> Option<WindowSnapshot> {
+        self.window_snapshots.remove(&id)
+    }
+
+    /// Records a stale-read fault consumed on this node: subject and
+    /// the reader that read it. Lets a test prove the updater stale
+    /// branch consumed exactly one armed fault instead of passing on
+    /// a global counter.
+    pub fn take_stale_read_fault(
+        &mut self,
+        subject_id: &str,
+    ) -> Option<String> {
+        self.stale_read_faults
+            .iter()
+            .find(|(subject, _)| subject == subject_id)
+            .map(|(_, reader)| reader.clone())
     }
 
     /// Clones of the outbound messages currently held, so a test can

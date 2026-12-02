@@ -3352,7 +3352,8 @@ impl Api {
 
     /// Reads back this node's ownership view of a subject: actual
     /// owner, pending new owner, old owners with their last sn (by
-    /// key), and how many stints the log holds.
+    /// key), and every stint with owner, transfer sn, exit sn,
+    /// reign start, outcome and governance bounds.
     pub async fn test_witnesses_ownership(
         &self,
         governance_id: &DigestIdentifier,
@@ -3362,7 +3363,7 @@ impl Api {
             Option<PublicKey>,
             Option<PublicKey>,
             Vec<(PublicKey, u64)>,
-            usize,
+            Vec<(PublicKey, u64, u64, u64, String, u64, u64)>,
         ),
         Error,
     > {
@@ -3428,63 +3429,6 @@ impl Api {
             _ => Err(Error::UnexpectedResponse {
                 actor: "witnesses_register".to_owned(),
                 expected: "TrackerLimits".to_owned(),
-                received: "other".to_owned(),
-            }),
-        }
-    }
-
-    /// Reads status and window over an explicit ledger: ownership is
-    /// rebuilt from the batch on the register while mappings, grants
-    /// and roles come from this node. Used to pin that a stale stored
-    /// ownership never leaks its search into a newer supplied one.
-    pub async fn test_status_and_window_over_ledger(
-        &self,
-        governance_id: &DigestIdentifier,
-        subject_id: DigestIdentifier,
-        ledger: Vec<crate::model::event::Ledger>,
-        node: PublicKey,
-        namespace: String,
-        schema_id: ave_common::SchemaType,
-        actual_sn: Option<u64>,
-    ) -> Result<
-        (
-            Option<u64>,
-            crate::governance::witnesses_register::HiSnLimit,
-            crate::governance::witnesses_register::GovVersionLimit,
-            Option<u64>,
-        ),
-        Error,
-    > {
-        use crate::governance::witnesses_register::{
-            WitnessesRegisterMessage, WitnessesRegisterResponse,
-        };
-        let actor = self.test_witnesses_register(governance_id).await?;
-        match actor
-            .ask(
-                WitnessesRegisterMessage::QueryWitnessStatusAndWindowOverLedger {
-                    subject_id,
-                    ledger,
-                    node,
-                    namespace,
-                    schema_id,
-                    actual_sn,
-                },
-            )
-            .await?
-        {
-            WitnessesRegisterResponse::WitnessStatusAndWindow {
-                status,
-                sn,
-                ..
-            } => Ok((
-                status.access_sn,
-                status.hi_sn_limit,
-                status.gov_version_limit,
-                sn,
-            )),
-            _ => Err(Error::UnexpectedResponse {
-                actor: "witnesses_register".to_owned(),
-                expected: "WitnessStatusAndWindow".to_owned(),
                 received: "other".to_owned(),
             }),
         }
@@ -3930,14 +3874,6 @@ impl Api {
         Ok(())
     }
 
-    /// Arms a local SN read failure for the next stale completion
-    /// check on this node. The stale path must propagate the error
-    /// instead of certifying by default.
-    pub async fn test_fail_next_local_sn_read(&self) -> Result<(), Error> {
-        crate::model::common::subject::arm_fail_next_local_sn_read();
-        Ok(())
-    }
-
     /// Arms a persistent local SN read failure for one subject. The
     /// stale path must propagate the error instead of certifying by
     /// default; per-subject isolation keeps parallel tests apart.
@@ -3945,9 +3881,10 @@ impl Api {
         &self,
         subject_id: DigestIdentifier,
     ) -> Result<(), Error> {
-        crate::model::common::subject::arm_fail_local_sn_read_for(
-            &subject_id.to_string(),
-        );
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .arm_fail_local_sn_read_for(subject_id.to_string());
         Ok(())
     }
 
@@ -3957,9 +3894,63 @@ impl Api {
         &self,
         subject_id: DigestIdentifier,
     ) -> Result<u64, Error> {
-        Ok(crate::model::common::subject::stale_read_error_count(
-            &subject_id.to_string(),
-        ))
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stale_read_error_count(&subject_id.to_string()))
+    }
+
+    /// Test-only reader that consumed the one-shot stale-read fault
+    /// for one subject on this node. Proves the updater branch
+    /// consumed the armed fault instead of another reader.
+    pub async fn test_stale_read_fault_reader(
+        &self,
+        subject_id: DigestIdentifier,
+    ) -> Result<Option<String>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_stale_read_fault(&subject_id.to_string()))
+    }
+
+    /// Parks or releases the governance completion decision after the
+    /// batch is durable and before notification/fallback.
+    pub async fn test_pause_copy_decision(
+        &self,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_copy_decision_paused(pause);
+        Ok(())
+    }
+
+    /// Number of batches parked at the governance completion boundary.
+    pub async fn test_copy_decision_hold_count(&self) -> Result<u64, Error> {
+        let faults = self.test_faults()?;
+        let count = faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .copy_decision_hold_count();
+        Ok(count)
+    }
+
+    /// Test-only processed copy decisions for one subject and tip:
+    /// (generation, notified, late supervised, fallback ran). Lets a
+    /// test wait for the decision instead of polling between apply and notify.
+    pub async fn test_copy_decisions(
+        &self,
+        subject_id: DigestIdentifier,
+        tip: u64,
+    ) -> Result<Vec<(u64, bool, bool, bool)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .copy_decisions(&subject_id.to_string(), tip))
     }
 
     /// Test-only: whether Node has completed registration of a
@@ -4310,6 +4301,40 @@ impl Api {
         Ok(count)
     }
 
+    /// Parks or releases the aux pre-read barrier for one transfer
+    /// hash on one worker path: only that hint parks, never a
+    /// concurrent winner with other bytes.
+    pub async fn test_pause_verify_before_sn_for(
+        &self,
+        subject_id: DigestIdentifier,
+        hash: DigestIdentifier,
+        worker: &str,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_verify_before_sn_paused_for(
+                subject_id.to_string(),
+                hash.to_string(),
+                worker.to_owned(),
+                pause,
+            );
+        Ok(())
+    }
+
+    /// Every identified pre-update hold as
+    /// (subject, transfer hash, worker, seq) in park order.
+    pub async fn test_verify_before_sn_holds(
+        &self,
+    ) -> Result<Vec<(String, String, String, u64)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .verify_before_sn_holds())
+    }
+
     /// Parks or releases the stale pre-ACK barrier: while paused, a
     /// same-SN push that lost the apply race waits before re-reading
     /// the local tip for the hash comparison.
@@ -4332,6 +4357,40 @@ impl Api {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stale_pre_ack_hold_count();
         Ok(count)
+    }
+
+    /// Parks or releases the stale pre-ACK barrier for one received
+    /// hash on one worker path: only that hint parks, so the zero-ACK
+    /// verdict is attributed to the right message.
+    pub async fn test_pause_stale_pre_ack_for(
+        &self,
+        subject_id: DigestIdentifier,
+        hash: DigestIdentifier,
+        worker: &str,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_stale_pre_ack_paused_for(
+                subject_id.to_string(),
+                hash.to_string(),
+                worker.to_owned(),
+                pause,
+            );
+        Ok(())
+    }
+
+    /// Every identified post-update hold as
+    /// (subject, received hash, worker, attempt) in park order.
+    pub async fn test_stale_pre_ack_holds(
+        &self,
+    ) -> Result<Vec<(String, String, String, u64)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stale_pre_ack_holds())
     }
 
     /// Parks or releases the local-hash after-acquire barrier: while
@@ -4358,6 +4417,164 @@ impl Api {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .local_hash_after_acquire_hold_count();
         Ok(count)
+    }
+
+    /// Parks or releases the local-hash after-acquire barrier for one
+    /// transfer hash on one worker path: only that read parks while
+    /// holding its own lease.
+    pub async fn test_pause_local_hash_after_acquire_for(
+        &self,
+        subject_id: DigestIdentifier,
+        hash: DigestIdentifier,
+        worker: &str,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_local_hash_after_acquire_paused_for(
+                subject_id.to_string(),
+                hash.to_string(),
+                worker.to_owned(),
+                pause,
+            );
+        Ok(())
+    }
+
+    /// Every identified after-acquire hold as
+    /// (subject, transfer hash, worker, attempt) in park order.
+    pub async fn test_local_hash_after_acquire_holds(
+        &self,
+    ) -> Result<Vec<(String, String, String, u64)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .local_hash_after_acquire_holds())
+    }
+
+    /// Applies ledger events straight to this node's tracker without
+    /// going through any distributor worker: lets a test land the
+    /// genuine variant while two readers stay parked, without
+    /// involving a third worker or writing the database directly.
+    /// Holds its own subject lease only for the apply and releases
+    /// it before returning, so the parked readers keep the only
+    /// remaining tracked requesters.
+    pub async fn test_apply_ledger_direct(
+        &self,
+        subject_id: DigestIdentifier,
+        ledger: Vec<crate::model::event::Ledger>,
+    ) -> Result<(), Error> {
+        use crate::node::subject_manager::{
+            SubjectManager, SubjectManagerMessage, SubjectManagerResponse,
+        };
+        use crate::tracker::{Tracker, TrackerMessage, TrackerResponse};
+        let tip = ledger.last().map(|event| event.sn).unwrap_or(0);
+        let requester = "test-direct-apply".to_owned();
+        let manager = self
+            .system
+            .get_actor::<SubjectManager>(&ActorPath::from(
+                "/user/node/subject_manager",
+            ))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "subject_manager".to_owned(),
+                reason: "subject manager not found".to_owned(),
+            })?;
+        match manager
+            .ask(SubjectManagerMessage::Up {
+                subject_id: subject_id.clone(),
+                requester: requester.clone(),
+                create_ledger: None,
+            })
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "subject_manager".to_owned(),
+                reason: "direct apply Up failed".to_owned(),
+            })? {
+            SubjectManagerResponse::Up => {}
+            _ => {
+                return Err(Error::UnexpectedResponse {
+                    actor: "subject_manager".to_owned(),
+                    expected: "Up".to_owned(),
+                    received: "other".to_owned(),
+                });
+            }
+        }
+        let result = async {
+            let actor = self
+                .system
+                .get_actor::<Tracker>(&ActorPath::from(format!(
+                    "/user/node/subject_manager/{subject_id}"
+                )))
+                .await
+                .map_err(|_| Error::MissingResource {
+                    name: "tracker".to_owned(),
+                    reason: "tracker actor not found".to_owned(),
+                })?;
+            match actor
+                .ask(TrackerMessage::UpdateLedger { events: ledger })
+                .await
+                .map_err(|_| Error::MissingResource {
+                    name: "tracker".to_owned(),
+                    reason: "direct ledger apply failed".to_owned(),
+                })? {
+                TrackerResponse::UpdateResult(..) => Ok::<(), Error>(()),
+                _ => Err(Error::UnexpectedResponse {
+                    actor: "tracker".to_owned(),
+                    expected: "UpdateResult".to_owned(),
+                    received: "other".to_owned(),
+                }),
+            }?;
+            for _ in 0..100 {
+                let applied = self
+                    .test_get_tracker_ledger(subject_id.clone(), tip)
+                    .await
+                    .map(|ledger| {
+                        ledger.iter().map(|event| event.sn).max().unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                if applied >= tip {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let applied = self
+                .test_get_tracker_ledger(subject_id.clone(), tip)
+                .await
+                .map(|ledger| {
+                    ledger.iter().map(|event| event.sn).max().unwrap_or(0)
+                })
+                .unwrap_or(0);
+            if applied < tip {
+                return Err(Error::MissingResource {
+                    name: "tracker".to_owned(),
+                    reason: "direct ledger apply never landed".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        .await;
+        let release = manager
+            .ask(SubjectManagerMessage::Finish {
+                subject_id,
+                requester,
+            })
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "subject_manager".to_owned(),
+                reason: "direct apply release failed".to_owned(),
+            });
+        match (result, release) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(SubjectManagerResponse::Finish)) => Ok(()),
+            (Ok(()), Ok(_)) => Err(Error::UnexpectedResponse {
+                actor: "subject_manager".to_owned(),
+                expected: "Finish".to_owned(),
+                received: "other".to_owned(),
+            }),
+        }
     }
 
     /// Parks (`pause == true`) or releases the single-push
@@ -4620,6 +4837,27 @@ impl Api {
         }
     }
 
+    /// Test-only processed version-sync answers for a subject, peer
+    /// and reported generation, as (current round, consumed) pairs in
+    /// processing order. Lets a test prove a retained answer was
+    /// delivered and discarded instead of closing the round.
+    pub async fn test_version_answers(
+        &self,
+        governance_id: DigestIdentifier,
+        peer: PublicKey,
+        generation: u64,
+    ) -> Result<Vec<(u64, bool)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .version_answers(
+                &governance_id.to_string(),
+                &peer.to_string(),
+                generation,
+            ))
+    }
+
     /// Test-only: delivers a stale round timeout to the governance
     /// version sync of one governance. Lets a test prove an old
     /// timeout can not close the active round, drain its peers or
@@ -4757,6 +4995,38 @@ impl Api {
             .system
             .get_actor::<crate::update::Update>(&ActorPath::from(format!(
                 "/user/node/auth/{subject_id}"
+            )))
+            .await
+            .is_ok())
+    }
+
+    /// Test-only: whether the Request child updater of one manager is
+    /// still alive. A Request updater lives under its manager
+    /// (`/user/request/<manager>/update`), never under
+    /// `/user/node/auth`, so the Auth liveness probe cannot see it.
+    pub async fn test_request_update_alive(
+        &self,
+        manager_name: DigestIdentifier,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .system
+            .get_actor::<crate::update::Update>(&ActorPath::from(format!(
+                "/user/request/{manager_name}/update"
+            )))
+            .await
+            .is_ok())
+    }
+
+    /// Test-only: whether the manual governance updater exists. Request
+    /// copies must prove that neither Auth nor this path can certify them.
+    pub async fn test_gov_manual_update_alive(
+        &self,
+        governance_id: DigestIdentifier,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .system
+            .get_actor::<crate::update::Update>(&ActorPath::from(format!(
+                "/user/node/subject_manager/{governance_id}/gov_manual_update"
             )))
             .await
             .is_ok())
@@ -5064,15 +5334,30 @@ impl Api {
     }
 
     /// Push-fragment lifecycle for one subject: failed initial
-    /// sends, resent group identities, consumed acks, live groups
-    /// and live timers, in that order. Lets a test prove the
-    /// injected first-send failure really fired, the retry resent
-    /// the whole group under the same identity, the ack was consumed
-    /// exactly once and no group or timer is left pending.
+    /// sends, resent group identities, consumed acks, live groups,
+    /// live timers, cumulative group opens, cumulative group closes,
+    /// cumulative timer arms and cumulative timer gones, in that
+    /// order. Lets a test prove the injected first-send failure
+    /// really fired, the retry resent the whole group under the same
+    /// identity, the ack was consumed exactly once, the group opened
+    /// and closed exactly once and no group or timer is left pending.
     pub async fn test_push_frag_stats(
         &self,
         subject_id: DigestIdentifier,
-    ) -> Result<(u64, Vec<DigestIdentifier>, u64, i64, i64), Error> {
+    ) -> Result<
+        (
+            u64,
+            Vec<DigestIdentifier>,
+            u64,
+            i64,
+            i64,
+            u64,
+            u64,
+            u64,
+            u64,
+        ),
+        Error,
+    > {
         let stats = self
             .system
             .get_helper::<
@@ -5147,12 +5432,22 @@ impl Api {
         &self,
         subject_id: DigestIdentifier,
     ) -> Result<(), Error> {
+        self.test_evict_verify_cursor_on("/user/node/distributor", subject_id)
+            .await
+    }
+
+    /// Test-only cursor eviction on one distributor worker path, with
+    /// the same effect as an LRU eviction. Lets a test force a full
+    /// rebuild on the per-subject worker as well as the global one.
+    pub async fn test_evict_verify_cursor_on(
+        &self,
+        worker_path: &str,
+        subject_id: DigestIdentifier,
+    ) -> Result<(), Error> {
         use crate::distribution::worker::{DistriWorker, DistriWorkerMessage};
         let actor = self
             .system
-            .get_actor::<DistriWorker>(&ActorPath::from(
-                "/user/node/distributor",
-            ))
+            .get_actor::<DistriWorker>(&ActorPath::from(worker_path.to_owned()))
             .await
             .map_err(|_| Error::MissingResource {
                 name: "distributor".to_owned(),
@@ -5164,6 +5459,72 @@ impl Api {
             .map_err(|_| Error::MissingResource {
                 name: "distributor".to_owned(),
                 reason: "Failed to evict verify cursor".to_owned(),
+            })
+    }
+
+    /// Parks or releases the node-level distributor inside the
+    /// aux-evidence ledger reload; the per-subject path stays free.
+    pub async fn test_pause_aux_ledger_global(
+        &self,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_aux_ledger_paused_global(pause);
+        Ok(())
+    }
+
+    /// Parks or releases per-subject distributors inside the
+    /// aux-evidence ledger reload; the node-level path stays free.
+    pub async fn test_pause_aux_ledger_subject(
+        &self,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_aux_ledger_paused_subject(pause);
+        Ok(())
+    }
+
+    /// Every aux-ledger hold as (subject, worker, seq) in park order.
+    /// Proves both readers reached `load_local_ledger` with their own
+    /// lease instead of sharing one entry.
+    pub async fn test_aux_ledger_holds(
+        &self,
+    ) -> Result<Vec<(String, String, u64)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .aux_ledger_holds())
+    }
+
+    /// Arms the one-shot dead-round record fault on one distributor
+    /// worker path: the next `NoteDeadSupervisedRound` for the given
+    /// generation fails instead of recording, so the updater's `ask`
+    /// surfaces a real error while the worker stays alive.
+    pub async fn test_fail_next_note_dead_on(
+        &self,
+        worker_path: &str,
+        generation: u64,
+    ) -> Result<(), Error> {
+        use crate::distribution::worker::{DistriWorker, DistriWorkerMessage};
+        let actor = self
+            .system
+            .get_actor::<DistriWorker>(&ActorPath::from(worker_path.to_owned()))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "Distributor actor not found".to_owned(),
+            })?;
+        actor
+            .tell(DistriWorkerMessage::TestFailNextNoteDead { generation })
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "Failed to arm note dead fault".to_owned(),
             })
     }
 
@@ -5530,16 +5891,34 @@ impl Api {
         generation: u64,
         target_sn: u64,
     ) -> Result<(), Error> {
+        self.test_note_dead_supervised_round_on(
+            "/user/node/distributor",
+            subject_id,
+            generation,
+            target_sn,
+        )
+        .await
+    }
+
+    /// Records a dead supervised round directly on one distributor
+    /// worker path. Lets a test arm the per-subject worker without
+    /// touching the global one, proving unknown stays fail-closed
+    /// when the per-subject record is missing.
+    pub async fn test_note_dead_supervised_round_on(
+        &self,
+        worker_path: &str,
+        subject_id: DigestIdentifier,
+        generation: u64,
+        target_sn: u64,
+    ) -> Result<(), Error> {
         use crate::distribution::worker::{DistriWorker, DistriWorkerMessage};
         let actor = self
             .system
-            .get_actor::<DistriWorker>(&ActorPath::from(
-                "/user/node/distributor".to_owned(),
-            ))
+            .get_actor::<DistriWorker>(&ActorPath::from(worker_path.to_owned()))
             .await
             .map_err(|_| Error::MissingResource {
                 name: "distributor".to_owned(),
-                reason: "global distributor not found".to_owned(),
+                reason: "distributor not found".to_owned(),
             })?;
         actor
             .ask(DistriWorkerMessage::NoteDeadSupervisedRound {
@@ -5553,6 +5932,245 @@ impl Api {
                 reason: "dead-round record failed".to_owned(),
             })?;
         Ok(())
+    }
+
+    /// Parks or releases the node-level distributor at the copy
+    /// decision boundary; the per-subject path stays free.
+    pub async fn test_pause_copy_decision_global(
+        &self,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_copy_decision_paused_global(pause);
+        Ok(())
+    }
+
+    /// Parks or releases per-subject distributors at the copy
+    /// decision boundary; the node-level path stays free.
+    pub async fn test_pause_copy_decision_subject(
+        &self,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_copy_decision_paused_subject(pause);
+        Ok(())
+    }
+
+    /// Holds parked at the copy decision boundary for one worker path.
+    pub async fn test_copy_decision_holds_for(
+        &self,
+        worker: &str,
+    ) -> Result<u64, Error> {
+        let faults = self.test_faults()?;
+        let count = faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .copy_decision_hold_count_for(worker);
+        Ok(count)
+    }
+
+    /// Test-only processed copy decisions with the worker that ran
+    /// them: (generation, worker, notified, late, fallback).
+    pub async fn test_copy_decisions_with_worker(
+        &self,
+        subject_id: DigestIdentifier,
+        tip: u64,
+    ) -> Result<Vec<(u64, String, bool, bool, bool)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .copy_decisions_with_worker(&subject_id.to_string(), tip))
+    }
+
+    /// Test-only snapshot of one distributor's bounded dead-round
+    /// memory, read directly from the worker. Returns (worker,
+    /// entries, order, total).
+    pub async fn test_dead_round_snapshot(
+        &self,
+        worker_path: &str,
+    ) -> Result<(String, Vec<(String, u64, u64)>, Vec<String>, usize), Error>
+    {
+        use crate::distribution::worker::{DistriWorker, DistriWorkerMessage};
+        let id = self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_dead_snapshot_id();
+        let actor = self
+            .system
+            .get_actor::<DistriWorker>(&ActorPath::from(worker_path.to_owned()))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "distributor not found".to_owned(),
+            })?;
+        actor
+            .ask(DistriWorkerMessage::TestSnapshotDeadRounds {
+                snapshot_id: id,
+            })
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "dead-round snapshot failed".to_owned(),
+            })?;
+        let snapshot = self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dead_snapshot(id)
+            .ok_or_else(|| Error::MissingResource {
+                name: "dead_snapshot".to_owned(),
+                reason: "snapshot not reported".to_owned(),
+            })?;
+        Ok((
+            snapshot.worker,
+            snapshot.entries,
+            snapshot.order,
+            snapshot.total,
+        ))
+    }
+
+    /// Test-only consumed dead-round record faults: (worker, subject,
+    /// generation) in consumption order. Lets a test prove the `ask`
+    /// really failed with the worker alive.
+    pub async fn test_dead_record_failures(
+        &self,
+    ) -> Result<Vec<(String, String, u64)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dead_record_failures())
+    }
+
+    /// Test-only untrimmed tracker window from one distributor worker,
+    /// through the same production constructor the head offer uses but
+    /// without the `take(1)` trim. Returns the reporting worker and the
+    /// window (sn, transfer_sn, clear_sn, ranges), or None when the
+    /// worker could not build it.
+    pub async fn test_query_tracker_window_untrimmed(
+        &self,
+        worker_path: &str,
+        subject_id: DigestIdentifier,
+        sender: PublicKey,
+        actual_sn: Option<u64>,
+    ) -> Result<
+        (
+            String,
+            Option<(
+                u64,
+                Option<u64>,
+                Option<u64>,
+                Vec<
+                    crate::governance::witnesses_register::TrackerDeliveryRange,
+                >,
+            )>,
+        ),
+        Error,
+    > {
+        use crate::distribution::worker::{DistriWorker, DistriWorkerMessage};
+        let id = self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_window_snapshot_id();
+        let actor = self
+            .system
+            .get_actor::<DistriWorker>(&ActorPath::from(worker_path.to_owned()))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "distributor not found".to_owned(),
+            })?;
+        actor
+            .ask(DistriWorkerMessage::TestQueryTrackerWindowUntrimmed {
+                snapshot_id: id,
+                subject_id,
+                sender,
+                actual_sn,
+            })
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "window query failed".to_owned(),
+            })?;
+        let snapshot = self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .window_snapshot(id)
+            .ok_or_else(|| Error::MissingResource {
+                name: "window_snapshot".to_owned(),
+                reason: "window not reported".to_owned(),
+            })?;
+        Ok((snapshot.worker, snapshot.window))
+    }
+
+    /// Test-only production head offer from one distributor worker,
+    /// through `build_last_sn_offer` with its `take(1)` trim. Returns
+    /// the reporting worker and the window (sn, transfer_sn None,
+    /// clear_sn, ranges), or None when the worker could not build it.
+    pub async fn test_query_tracker_head_offer(
+        &self,
+        worker_path: &str,
+        subject_id: DigestIdentifier,
+        sender: PublicKey,
+        actual_sn: Option<u64>,
+    ) -> Result<
+        (
+            String,
+            Option<(
+                u64,
+                Option<u64>,
+                Option<u64>,
+                Vec<
+                    crate::governance::witnesses_register::TrackerDeliveryRange,
+                >,
+            )>,
+        ),
+        Error,
+    > {
+        use crate::distribution::worker::{DistriWorker, DistriWorkerMessage};
+        let id = self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_window_snapshot_id();
+        let actor = self
+            .system
+            .get_actor::<DistriWorker>(&ActorPath::from(worker_path.to_owned()))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "distributor not found".to_owned(),
+            })?;
+        actor
+            .ask(DistriWorkerMessage::TestQueryTrackerHeadOffer {
+                snapshot_id: id,
+                subject_id,
+                sender,
+                actual_sn,
+            })
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "distributor".to_owned(),
+                reason: "head offer query failed".to_owned(),
+            })?;
+        let snapshot = self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .window_snapshot(id)
+            .ok_or_else(|| Error::MissingResource {
+                name: "window_snapshot".to_owned(),
+                reason: "head offer not reported".to_owned(),
+            })?;
+        Ok((snapshot.worker, snapshot.window))
     }
 
     /// Whether the subject currently has live requesters: a stale
@@ -6310,6 +6928,53 @@ impl Api {
                 received: "other".to_owned(),
             }),
         }
+    }
+
+    /// Records a batch of per-SN tracker visibility spans directly on
+    /// the register through one production-equivalent batch event
+    /// (same `record_event` per span the tracker apply drives, plus
+    /// the same `UpdateSn` tip advance below), then advances the
+    /// register tip with a production `UpdateSn`. Lets a test seed
+    /// tens of thousands of alternating spans without paying one
+    /// journal write per SN; the ranges below are still built by the
+    /// real window constructor, never by hand.
+    pub async fn test_record_tracker_visibility_batch(
+        &self,
+        governance_id: DigestIdentifier,
+        subject_id: DigestIdentifier,
+        spans: Vec<(
+            u64,
+            crate::model::common::TrackerVisibilityMode,
+            crate::model::common::TrackerStoredVisibility,
+            crate::model::common::TrackerEventVisibility,
+        )>,
+        final_sn: u64,
+    ) -> Result<(), Error> {
+        use crate::governance::witnesses_register::{
+            WitnessesRegister, WitnessesRegisterMessage,
+        };
+        let actor: ActorRef<WitnessesRegister> = self
+            .system
+            .get_actor(&ActorPath::from(format!(
+                "/user/node/subject_manager/{governance_id}/witnesses_register"
+            )))
+            .await
+            .map_err(|e| actor_communication_error("witnesses_register", e))?;
+        actor
+            .tell(WitnessesRegisterMessage::UpdateTrackerVisibilityBatch {
+                subject_id: subject_id.clone(),
+                spans,
+            })
+            .await
+            .map_err(|e| actor_communication_error("witnesses_register", e))?;
+        actor
+            .tell(WitnessesRegisterMessage::UpdateSn {
+                subject_id,
+                sn: final_sn,
+            })
+            .await
+            .map_err(|e| actor_communication_error("witnesses_register", e))?;
+        Ok(())
     }
 
     /// Governance-schema evaluator keys in the role register, for

@@ -636,6 +636,8 @@ impl DistriWorker {
                             // certification; only an unsupervised copy
                             // (periodic version sync with no update round)
                             // runs it here directly.
+                            #[cfg(feature = "test")]
+                            Self::pause_before_copy_decision(ctx).await;
                             let notified = self
                                 .notify_update_done(
                                     ctx,
@@ -649,13 +651,23 @@ impl DistriWorker {
                             // below its target is not an unsupervised
                             // copy: acquiring here would clear markers
                             // and unblock serving ahead of the tip.
-                            if !notified
-                                && !self.is_late_supervised_below_target(
+                            let late_supervised = self
+                                .is_late_supervised_below_target(
                                     &subject_id,
                                     info.version,
                                     last_sn,
-                                )
-                            {
+                                );
+                            #[cfg(feature = "test")]
+                            Self::note_copy_decision(
+                                ctx,
+                                &subject_id,
+                                last_sn,
+                                info.version,
+                                notified,
+                                late_supervised,
+                                !notified && !late_supervised,
+                            );
+                            if !notified && !late_supervised {
                                 self.trigger_deferred_acquisition(
                                     ctx,
                                     &subject_id,
@@ -787,6 +799,8 @@ impl DistriWorker {
                     // unsupervised version-sync copies run it here.
                     // A late supervised answer below its target runs
                     // neither: it must not acquire or unblock serving.
+                    #[cfg(feature = "test")]
+                    Self::pause_before_copy_decision(ctx).await;
                     let notified = self
                         .notify_update_done(
                             ctx,
@@ -796,13 +810,22 @@ impl DistriWorker {
                             true,
                         )
                         .await;
-                    if !notified
-                        && !self.is_late_supervised_below_target(
-                            &subject_id,
-                            info.version,
-                            applied_hi_sn,
-                        )
-                    {
+                    let late_supervised = self.is_late_supervised_below_target(
+                        &subject_id,
+                        info.version,
+                        applied_hi_sn,
+                    );
+                    #[cfg(feature = "test")]
+                    Self::note_copy_decision(
+                        ctx,
+                        &subject_id,
+                        applied_hi_sn,
+                        info.version,
+                        notified,
+                        late_supervised,
+                        !notified && !late_supervised,
+                    );
+                    if !notified && !late_supervised {
                         self.trigger_deferred_acquisition(ctx, &subject_id)
                             .await;
                     }
@@ -2105,6 +2128,83 @@ impl DistriWorker {
     /// whether any round was notified so governance copies only run
     /// deferred acquisition when no supervisor exists (unsupervised
     /// version-sync path). Trackers only use the auth round.
+    #[cfg(feature = "test")]
+    fn copy_decision_paused(ctx: &ActorContext<Self>) -> bool {
+        use crate::helpers::network::test_faults::SharedFaultRegistry;
+        let worker = Self::worker_path(ctx);
+        ctx.system()
+            .get_helper::<SharedFaultRegistry>("test_faults")
+            .and_then(|registry| {
+                registry.lock().ok().map(|faults| {
+                    faults.copy_decision_paused()
+                        || faults.copy_decision_paused_for(&worker)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(feature = "test")]
+    fn note_copy_decision_hold(ctx: &ActorContext<Self>) {
+        use crate::helpers::network::test_faults::SharedFaultRegistry;
+        let worker = Self::worker_path(ctx);
+        if let Some(registry) = ctx
+            .system()
+            .get_helper::<SharedFaultRegistry>("test_faults")
+            && let Ok(mut faults) = registry.lock()
+        {
+            faults.note_copy_decision_hold_for(worker);
+        }
+    }
+
+    /// Pauses after the governance batch is durable and before its
+    /// completion decision, so tests can inspect deferred markers and
+    /// the acquisition boundary without relying on scheduling.
+    #[cfg(feature = "test")]
+    async fn pause_before_copy_decision(ctx: &ActorContext<Self>) {
+        let mut noted = false;
+        while Self::copy_decision_paused(ctx) {
+            if !noted {
+                Self::note_copy_decision_hold(ctx);
+                noted = true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Records a processed copy decision: subject, applied tip and
+    /// generation, whether an updater was notified, whether the late answer was
+    /// classified as a dead supervised round below target and whether
+    /// the direct fallback ran. Lets a test wait for the decision
+    /// itself instead of reading counts between apply and notify.
+    #[cfg(feature = "test")]
+    fn note_copy_decision(
+        ctx: &ActorContext<Self>,
+        subject_id: &DigestIdentifier,
+        tip: u64,
+        generation: u64,
+        notified: bool,
+        late_supervised: bool,
+        fallback: bool,
+    ) {
+        use crate::helpers::network::test_faults::SharedFaultRegistry;
+        let worker = Self::worker_path(ctx);
+        if let Some(registry) = ctx
+            .system()
+            .get_helper::<SharedFaultRegistry>("test_faults")
+            && let Ok(mut faults) = registry.lock()
+        {
+            faults.note_copy_decision_for(
+                subject_id.to_string(),
+                tip,
+                generation,
+                worker,
+                notified,
+                late_supervised,
+                fallback,
+            );
+        }
+    }
+
     async fn notify_update_done(
         &self,
         ctx: &ActorContext<Self>,
@@ -2165,40 +2265,68 @@ impl DistriWorker {
         result
     }
 
+    /// Test-only post-update barrier for one received hash on one
+    /// worker: lets a test park exactly the divergent hint under test
+    /// while the genuine winner completes, so the zero-ACK verdict is
+    /// attributed to the right message. Production never arms it.
     #[cfg(feature = "test")]
-    fn stale_pre_ack_paused(ctx: &ActorContext<Self>) -> bool {
+    fn stale_pre_ack_paused_for(
+        ctx: &ActorContext<Self>,
+        subject_id: &DigestIdentifier,
+        hash: &str,
+        worker: &str,
+    ) -> bool {
         use crate::helpers::network::test_faults::SharedFaultRegistry;
         ctx.system()
             .get_helper::<SharedFaultRegistry>("test_faults")
             .and_then(|registry| {
-                registry
-                    .lock()
-                    .ok()
-                    .map(|faults| faults.stale_pre_ack_paused())
+                registry.lock().ok().map(|faults| {
+                    faults.stale_pre_ack_paused_for(
+                        &subject_id.to_string(),
+                        hash,
+                        worker,
+                    )
+                })
             })
             .unwrap_or(false)
     }
 
+    /// Test-only identified post-update barrier hit.
     #[cfg(feature = "test")]
-    fn note_stale_pre_ack_hold(ctx: &ActorContext<Self>) {
+    fn note_stale_pre_ack_hold_for(
+        ctx: &ActorContext<Self>,
+        subject_id: &DigestIdentifier,
+        hash: &str,
+        worker: &str,
+        attempt: u64,
+    ) {
         use crate::helpers::network::test_faults::SharedFaultRegistry;
         if let Some(registry) = ctx
             .system()
             .get_helper::<SharedFaultRegistry>("test_faults")
             && let Ok(mut faults) = registry.lock()
         {
-            faults.note_stale_pre_ack_hold();
+            faults.note_stale_pre_ack_hold_for(
+                subject_id.to_string(),
+                hash.to_owned(),
+                worker.to_owned(),
+                attempt,
+            );
         }
     }
 
     /// Hash of the locally stored event at `sn`, if readable. Used
     /// by the stale-push branch: only a byte-identical duplicate
-    /// earns an ACK, never a same-SN divergence.
+    /// earns an ACK, never a same-SN divergence. The test-only
+    /// barrier after the lease acquisition is armed per transfer hash
+    /// and worker, and only a matching hold is recorded.
     async fn local_event_hash(
         &self,
         ctx: &mut ActorContext<Self>,
         subject_id: &DigestIdentifier,
         sn: u64,
+        _hash: &DigestIdentifier,
+        _attempt: u64,
     ) -> Result<Option<DigestIdentifier>, ActorError> {
         let (path, subject_data) =
             get_subject_path_and_data(ctx, subject_id).await?;
@@ -2224,6 +2352,8 @@ impl DistriWorker {
                         #[cfg(feature = "test")]
                         {
                             use crate::helpers::network::test_faults::SharedFaultRegistry;
+                            let worker = Self::worker_path(ctx);
+                            let paused_hash = _hash.to_string();
                             let mut noted = false;
                             loop {
                                 let paused = ctx
@@ -2232,19 +2362,31 @@ impl DistriWorker {
                                         "test_faults",
                                     )
                                     .and_then(|registry| {
-                                        registry.lock().ok().map(|mut faults| {
-                                            if !noted {
+                                        registry.lock().ok().map(
+                                            |faults| {
                                                 faults
-                                                    .note_local_hash_after_acquire_hold(
-                                                    );
-                                                noted = true;
-                                            }
-                                            faults
-                                                .local_hash_after_acquire_paused(
+                                                .local_hash_after_acquire_paused_for(
+                                                    &subject_id.to_string(),
+                                                    &paused_hash,
+                                                    &worker,
                                                 )
-                                        })
+                                            },
+                                        )
                                     })
                                     .unwrap_or(false);
+                                if !noted && paused {
+                                    if let Some(registry) = ctx.system().get_helper::<SharedFaultRegistry>("test_faults")
+                                        && let Ok(mut faults) = registry.lock()
+                                    {
+                                        faults.note_local_hash_after_acquire_hold_for(
+                                            subject_id.to_string(),
+                                            paused_hash.clone(),
+                                            worker.clone(),
+                                            _attempt,
+                                        );
+                                    }
+                                    noted = true;
+                                }
                                 if !paused {
                                     break;
                                 }
@@ -2346,7 +2488,16 @@ impl DistriWorker {
                 // ACK. A same-SN divergence is never acknowledged (the
                 // correction request above already went out); acking
                 // the received hash would confirm bytes we do not hold.
-                match self.local_event_hash(ctx, &subject_id, sn).await? {
+                match self
+                    .local_event_hash(
+                        ctx,
+                        &subject_id,
+                        sn,
+                        &received_hash,
+                        attempt,
+                    )
+                    .await?
+                {
                     Some(local_hash) if local_hash == received_hash => {
                         self.send_last_event_ack(
                             sender.clone(),
@@ -2630,28 +2781,56 @@ impl DistriWorker {
                     // The entry stale check raced with a concurrent
                     // apply: only ack the exact bytes this node holds.
                     // A same-SN divergence that skipped as stale earns
-                    // no ack, no success and no effects.
+                    // no ack, no success and no effects. The barrier is
+                    // armed per received hash and worker, and only a
+                    // matching hold is recorded, so the winner's
+                    // completion can never satisfy a divergent hint's
+                    // wait.
                     #[cfg(feature = "test")]
                     {
-                        Self::note_stale_pre_ack_hold(ctx);
-                        while Self::stale_pre_ack_paused(ctx) {
+                        let worker = Self::worker_path(ctx);
+                        let hash = received_hash.to_string();
+                        let mut noted = false;
+                        while Self::stale_pre_ack_paused_for(
+                            ctx,
+                            &subject_id,
+                            &hash,
+                            &worker,
+                        ) {
+                            if !noted {
+                                Self::note_stale_pre_ack_hold_for(
+                                    ctx,
+                                    &subject_id,
+                                    &hash,
+                                    &worker,
+                                    attempt,
+                                );
+                                noted = true;
+                            }
                             tokio::time::sleep(
                                 std::time::Duration::from_millis(100),
                             )
                             .await;
                         }
                     }
-                    let local_hash =
-                        match self.local_event_hash(ctx, &subject_id, sn).await
-                        {
-                            Err(e) => {
-                                if let Some(lease) = lease {
-                                    lease.finish(ctx).await?;
-                                }
-                                return Err(e);
+                    let local_hash = match self
+                        .local_event_hash(
+                            ctx,
+                            &subject_id,
+                            sn,
+                            &received_hash,
+                            attempt,
+                        )
+                        .await
+                    {
+                        Err(e) => {
+                            if let Some(lease) = lease {
+                                lease.finish(ctx).await?;
                             }
-                            Ok(local_hash) => local_hash,
-                        };
+                            return Err(e);
+                        }
+                        Ok(local_hash) => local_hash,
+                    };
                     match local_hash {
                         Some(local_hash) if local_hash == received_hash => {
                             Self::note_copy_success(ctx, &subject_id, attempt)

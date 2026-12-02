@@ -7,8 +7,11 @@ mod common;
 
 use std::{sync::atomic::Ordering, time::Duration};
 
+use ave_common::identity::PublicKey;
+use ave_common::identity::keys::{Ed25519Signer, KeyPair};
 use ave_common::{identity::DigestIdentifier, response::RequestState};
 use ave_core::Api;
+use ave_core::helpers::network::ActorMessage;
 use ave_core::helpers::network::test_faults::{
     FaultAction, FaultDirection, FaultMessage, FaultRule,
 };
@@ -337,6 +340,694 @@ async fn tracker_request_resumes_distribution_after_commit() {
     let last = events.last().unwrap();
     assert_eq!(last.sn, 1);
     assert_tracker_fact_full(&last.event, payload, &[]);
+}
+
+async fn held_ledger_reqs(
+    api: &Api,
+    subject: &DigestIdentifier,
+) -> Vec<(String, Option<u64>, Option<u64>, u64)> {
+    api.test_held_outbound()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| match m.message {
+            ActorMessage::DistributionLedgerReq {
+                actual_sn,
+                target_sn,
+                subject_id,
+                ..
+            } if subject_id == *subject => Some((
+                m.info.receiver.to_string(),
+                actual_sn,
+                target_sn,
+                m.info.version,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Releases one genuine governance response and proves the exact
+/// deferred-acquisition boundary in both Request copy modes.
+async fn assert_request_copy_fallback(
+    learner: &Api,
+    governance_id: DigestIdentifier,
+    tip: u64,
+    base_count: u64,
+) {
+    learner.test_pause_copy_decision(true).await.unwrap();
+    assert_eq!(learner.test_release_held().await.unwrap(), 1);
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if learner.test_copy_decision_hold_count().await.unwrap() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(learner.test_copy_decision_hold_count().await.unwrap(), 1);
+    get_subject(learner, governance_id.clone(), Some(tip), true)
+        .await
+        .unwrap();
+    assert!(
+        !learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .unwrap()
+            .is_empty(),
+        "the applied schema must leave a real deferred marker"
+    );
+    assert_eq!(
+        learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .unwrap(),
+        base_count,
+        "the paused completion must not add an acquisition"
+    );
+    learner.test_pause_copy_decision(false).await.unwrap();
+
+    for _ in 0..100 {
+        let decisions = learner
+            .test_copy_decisions(governance_id.clone(), tip)
+            .await
+            .unwrap();
+        if decisions.iter().any(|(_, notified, late, fallback)| {
+            !notified && !late && *fallback
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let decisions = learner
+        .test_copy_decisions(governance_id.clone(), tip)
+        .await
+        .unwrap();
+    assert!(
+        decisions.iter().all(|(generation, ..)| *generation == 0),
+        "every Request completion must carry generation zero: {decisions:?}"
+    );
+    assert!(
+        decisions.iter().any(|(_, notified, late, fallback)| {
+            !notified && !late && *fallback
+        }),
+        "the Request response must run the direct fallback, got {decisions:?}"
+    );
+    for _ in 0..100 {
+        if learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .unwrap()
+            == base_count + 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .unwrap(),
+        base_count + 1,
+        "the Request copy must add exactly one acquisition"
+    );
+    let artifact_name = format!("{governance_id}_Other");
+    for _ in 0..100 {
+        if learner.test_has_contract_module(&artifact_name).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        learner.test_has_contract_module(&artifact_name).await,
+        "the deferred pass must make the Other artifact available"
+    );
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            learner
+                .test_deferred_acquisition_count(governance_id.clone())
+                .await
+                .unwrap(),
+            base_count + 1,
+            "the acquisition must stay at baseline plus one while quiescent"
+        );
+        assert!(
+            learner
+                .test_governance_pending_acquisitions(governance_id.clone())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the deferred marker must stay cleared"
+        );
+    }
+}
+
+#[test(tokio::test)]
+// A Request-driven governance reboot with two witnesses completes its
+// deferred acquisition: the multi-witness copy sends generation zero,
+// the updater stops after selecting, and the genuine response runs the
+// direct fallback exactly once instead of being lost as unknown.
+async fn governance_reboot_request_runs_deferred_acquisition() {
+    use std::str::FromStr;
+
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0], vec![0]],
+            always_accept: true,
+            is_service: false,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let w1 = nodes[1].api.clone();
+    let w2 = nodes[2].api.clone();
+    let learner = nodes[3].api.clone();
+    let w1_key = PublicKey::from_str(w1.public_key()).unwrap();
+    let learner_key = PublicKey::from_str(learner.public_key()).unwrap();
+
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&w1, &w2, &learner]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [
+                {"name": "W1", "key": w1.public_key()},
+                {"name": "W2", "key": w2.public_key()},
+                {"name": "Learner", "key": learner.public_key()},
+            ]},
+            "roles": {
+                "governance": {"add": {"witness": ["W2", "Learner"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [
+                            {"name": "Owner", "namespace": []},
+                            {"name": "Learner", "namespace": []},
+                        ],
+                        "witness": [
+                            {"name": "W1", "namespace": []},
+                            {"name": "W2", "namespace": []},
+                        ],
+                        "creator": [
+                            {
+                                "name": "Owner",
+                                "namespace": [],
+                                "quantity": "infinity",
+                                "witnesses": [],
+                            },
+                            {
+                                "name": "Learner",
+                                "namespace": [],
+                                "quantity": "infinity",
+                                "witnesses": [
+                                    {"name": "W1", "viewpoints": []},
+                                ],
+                            },
+                        ],
+                        "issuer": [
+                            {"name": "Owner", "namespace": []},
+                            {"name": "Learner", "namespace": []},
+                        ],
+                    },
+                }],
+            },
+            "schemas": {"add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0},
+            }]},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let gov_tip = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    assert!(gov_tip >= 1, "setup must advance governance");
+    w2.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&w2, governance_id.clone(), Some(gov_tip), true)
+        .await
+        .unwrap();
+    // W1 only receives the schema configuration; it is not a
+    // governance witness and never joins the Request sweep.
+    w1.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&w1, governance_id.clone(), Some(gov_tip), true)
+        .await
+        .unwrap();
+    // The initial configuration arrives at W2 and the learner through
+    // ordinary live pushes; the Request baseline is measured afterwards.
+    for api in [&w2, &learner] {
+        get_subject(api, governance_id.clone(), Some(gov_tip), true)
+            .await
+            .unwrap();
+    }
+    // From here on the learner only advances through the driven pull.
+    for api in [&owner, &w1, &w2] {
+        for message in [
+            FaultMessage::DistributionLastEventReq,
+            FaultMessage::DistributionLastEventRes,
+        ] {
+            api.test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(learner_key.clone()),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+        }
+    }
+    // Only the Create distribution to W1 is discarded. The Request
+    // probes to Owner and W2 remain available for the two-offer sweep.
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLastEventReq,
+            peer: Some(w1_key.clone()),
+            remaining: None,
+            action: FaultAction::Drop,
+        })
+        .await
+        .unwrap();
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+
+    // A new schema makes the deferred acquisition observable. Owner
+    // and W2 reach this tip through normal distribution; the learner
+    // stays at gov_tip until the Request reboot.
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [{
+                "name": "Extra",
+                "key": KeyPair::Ed25519(Ed25519Signer::generate().unwrap())
+                    .public_key()
+                    .to_string(),
+            }]},
+            "schemas": {"add": [{
+                "id": "Other",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0},
+            }]},
+            "roles": {"schema": [{
+                "schema_id": "Other",
+                "add": {
+                    "evaluator": [
+                        {"name": "Owner", "namespace": []},
+                        {"name": "Learner", "namespace": []},
+                    ],
+                    "validator": [{"name": "Owner", "namespace": []}],
+                    "witness": [
+                        {"name": "W1", "namespace": []},
+                        {"name": "W2", "namespace": []},
+                    ],
+                    "creator": [{
+                        "name": "Owner",
+                        "namespace": [],
+                        "quantity": "infinity",
+                        "witnesses": [],
+                    }],
+                    "issuer": [{"name": "Owner", "namespace": []}],
+                },
+            }]},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let tip = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    assert!(tip > gov_tip, "the reboot must have a newer tip to copy");
+    get_subject(&w2, governance_id.clone(), Some(tip), true)
+        .await
+        .unwrap();
+
+    // Pin two genuine offers before allowing either to reach the
+    // learner. Create validation itself detects the newer governance
+    // and enters the real Normal reboot before registering the tracker.
+    for api in [&owner, &w2] {
+        api.test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::UpdateOffer,
+            peer: Some(learner_key.clone()),
+            remaining: Some(1),
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    }
+    let (_subject_id, manager_name) =
+        create_subject(&learner, governance_id.clone(), "Example", "", false)
+            .await
+            .unwrap();
+    for api in [&owner, &w2] {
+        let mut offered = false;
+        for _ in 0..100 {
+            offered = api.test_held_outbound().await.unwrap().iter().any(
+                |message| {
+                    matches!(
+                        &message.message,
+                        ActorMessage::UpdateOffer { offer } if offer.sn == tip
+                    )
+                },
+            );
+            if offered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(offered, "both selected witnesses must offer the real tip");
+        assert_eq!(api.test_release_held().await.unwrap(), 1);
+    }
+    // Exactly one selected pull follows the two offers. Its target and
+    // generation must come from the Request path, never from Auth.
+    for _ in 0..100 {
+        if held_ledger_reqs(&learner, &governance_id).await.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let reqs = held_ledger_reqs(&learner, &governance_id).await;
+    assert_eq!(reqs.len(), 1, "one supervised pull expected: {reqs:?}");
+    let (receiver, actual, target, version) = reqs[0].clone();
+    assert!(receiver == owner.public_key() || receiver == w2.public_key());
+    assert_eq!(actual, Some(gov_tip));
+    assert_eq!(target, Some(tip));
+
+    // Once both offers arrive the Request updater selects and stops.
+    let mut stopped = false;
+    for _ in 0..100 {
+        stopped = !learner
+            .test_request_update_alive(manager_name.clone())
+            .await
+            .unwrap();
+        if stopped {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(stopped, "the Request updater must stop after selecting");
+    assert!(
+        !learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .unwrap(),
+        "no Auth updater may certify this Request copy"
+    );
+    assert!(
+        !learner
+            .test_gov_manual_update_alive(governance_id.clone())
+            .await
+            .unwrap(),
+        "no manual updater may certify this Request copy"
+    );
+    assert_eq!(
+        learner
+            .get_subject_state(governance_id.clone())
+            .await
+            .unwrap()
+            .sn,
+        gov_tip,
+        "only the held Request response may advance the extra schema"
+    );
+    let base_count = learner
+        .test_deferred_acquisition_count(governance_id.clone())
+        .await
+        .unwrap();
+    let baseline_decisions = learner
+        .test_copy_decisions(governance_id.clone(), tip)
+        .await
+        .unwrap();
+    assert!(
+        baseline_decisions.is_empty(),
+        "no completion at the new tip may precede the held response"
+    );
+
+    assert_request_copy_fallback(
+        &learner,
+        governance_id.clone(),
+        tip,
+        base_count,
+    )
+    .await;
+    assert_eq!(version, 0, "Request copy must use generation zero");
+    node_running(&learner).await.unwrap();
+
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+#[test(tokio::test)]
+// The single-witness reboot uses the direct Request branch: no Update
+// actor, no supervised target and the same exactly-once deferred pass.
+async fn governance_reboot_single_witness_runs_deferred_acquisition() {
+    use std::str::FromStr;
+
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0]],
+            always_accept: true,
+            is_service: false,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let learner = nodes[1].api.clone();
+    let owner_key = PublicKey::from_str(owner.public_key()).unwrap();
+    let learner_key = PublicKey::from_str(learner.public_key()).unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&learner]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [
+                {"name": "Learner", "key": learner.public_key()},
+            ]},
+            "roles": {
+                "governance": {"add": {"witness": ["Learner"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [{"name": "Owner", "namespace": []}],
+                        "creator": [
+                            {
+                                "name": "Owner",
+                                "namespace": [],
+                                "quantity": "infinity",
+                                "witnesses": [],
+                            },
+                            {
+                                "name": "Learner",
+                                "namespace": [],
+                                "quantity": "infinity",
+                                "witnesses": [
+                                    {"name": "Owner", "viewpoints": []},
+                                ],
+                            },
+                        ],
+                        "issuer": [
+                            {"name": "Owner", "namespace": []},
+                            {"name": "Learner", "namespace": []},
+                        ],
+                    },
+                }],
+            },
+            "schemas": {"add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0},
+            }]},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let gov_tip = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    get_subject(&learner, governance_id.clone(), Some(gov_tip), true)
+        .await
+        .unwrap();
+
+    for message in [
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLastEventRes,
+    ] {
+        owner
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(learner_key.clone()),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLastEventReq,
+            peer: Some(owner_key.clone()),
+            remaining: None,
+            action: FaultAction::Drop,
+        })
+        .await
+        .unwrap();
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "schemas": {"add": [{
+                "id": "Other",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0},
+            }]},
+            "roles": {"schema": [{
+                "schema_id": "Other",
+                "add": {
+                    "evaluator": [
+                        {"name": "Owner", "namespace": []},
+                        {"name": "Learner", "namespace": []},
+                    ],
+                    "validator": [{"name": "Owner", "namespace": []}],
+                    "witness": [{"name": "Owner", "namespace": []}],
+                    "creator": [{
+                        "name": "Owner",
+                        "namespace": [],
+                        "quantity": "infinity",
+                        "witnesses": [],
+                    }],
+                    "issuer": [{"name": "Owner", "namespace": []}],
+                },
+            }]},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let tip = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    assert!(tip > gov_tip);
+
+    let (_subject_id, manager_name) =
+        create_subject(&learner, governance_id.clone(), "Example", "", false)
+            .await
+            .unwrap();
+    for _ in 0..100 {
+        if held_ledger_reqs(&learner, &governance_id).await.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let reqs = held_ledger_reqs(&learner, &governance_id).await;
+    assert_eq!(reqs.len(), 1, "one direct Request pull expected: {reqs:?}");
+    let (receiver, actual, target, version) = reqs[0].clone();
+    assert_eq!(receiver, owner.public_key());
+    assert_eq!(actual, Some(gov_tip));
+    assert_eq!(target, None, "single-witness copy stays open-ended");
+    assert_eq!(version, 0, "single-witness copy uses generation zero");
+    assert!(
+        !learner
+            .test_request_update_alive(manager_name.clone())
+            .await
+            .unwrap(),
+        "the direct single-witness branch never creates an Update actor"
+    );
+    assert!(
+        !learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .unwrap(),
+        "no Auth updater may certify this Request copy"
+    );
+    assert!(
+        !learner
+            .test_gov_manual_update_alive(governance_id.clone())
+            .await
+            .unwrap(),
+        "no manual updater may certify this Request copy"
+    );
+    assert_eq!(
+        learner
+            .get_subject_state(governance_id.clone())
+            .await
+            .unwrap()
+            .sn,
+        gov_tip
+    );
+    let base_count = learner
+        .test_deferred_acquisition_count(governance_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        learner
+            .test_copy_decisions(governance_id.clone(), tip)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_request_copy_fallback(
+        &learner,
+        governance_id.clone(),
+        tip,
+        base_count,
+    )
+    .await;
+    node_running(&learner).await.unwrap();
+
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
 }
 
 #[test(tokio::test)]

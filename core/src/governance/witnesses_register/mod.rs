@@ -232,6 +232,31 @@ pub enum OwnershipStintOutcome {
     Rejected,
 }
 
+/// First SN owned by the reign a new stint closes: the previous
+/// `Confirmed` exit plus one, or genesis when no `Confirmed` stint
+/// exists yet. Only the tail is inspected: stints stay ordered by
+/// exit, and every `Rejected` stint already carries the `from_sn` of
+/// the latest `Confirmed` one, so the tail alone decides. The `visit`
+/// callback observes each inspected stint so tests can count the work
+/// without measuring time; production passes a no-op.
+pub(crate) fn next_from_sn(
+    stints: &[OwnershipStint],
+    mut visit: impl FnMut(&OwnershipStint),
+) -> u64 {
+    // A new stint continues the latest Confirmed reign, never a
+    // Rejected proposal. The tail holds the answer: a Confirmed tail
+    // extends past its exit, a Rejected tail reuses its own recorded
+    // start from the latest Confirmed reign.
+    let Some(tail) = stints.last() else {
+        return 0;
+    };
+    visit(tail);
+    match tail.outcome {
+        OwnershipStintOutcome::Confirmed => tail.exit_sn.saturating_add(1),
+        OwnershipStintOutcome::Rejected => tail.from_sn,
+    }
+}
+
 #[derive(
     Debug,
     Clone,
@@ -315,6 +340,20 @@ pub enum WitnessesRegisterMessage {
         stored_visibility: TrackerStoredVisibility,
         event_visibility: TrackerEventVisibility,
     },
+    /// Test-only bulk visibility seeding: carries many per-SN spans
+    /// in one message so a wide suffix fixture applies through a
+    /// single journaled batch event instead of one event per SN.
+    /// The applied state is identical to sending each span alone.
+    #[cfg(feature = "test")]
+    UpdateTrackerVisibilityBatch {
+        subject_id: DigestIdentifier,
+        spans: Vec<(
+            u64,
+            TrackerVisibilityMode,
+            TrackerStoredVisibility,
+            TrackerEventVisibility,
+        )>,
+    },
     Reject {
         subject_id: DigestIdentifier,
         sn: u64,
@@ -370,18 +409,6 @@ pub enum WitnessesRegisterMessage {
         owner: Option<PublicKey>,
         owner_gov_version: Option<u64>,
     },
-    /// Test-only read of status and window over an explicit ledger:
-    /// ownership is rebuilt from the batch while mappings, grants and
-    /// roles come from this node. An empty ledger falls back to the
-    /// stored ownership.
-    QueryWitnessStatusAndWindowOverLedger {
-        subject_id: DigestIdentifier,
-        ledger: Vec<Ledger>,
-        node: PublicKey,
-        namespace: String,
-        schema_id: SchemaType,
-        actual_sn: Option<u64>,
-    },
     QueryWitnessStatus {
         subject_id: Option<DigestIdentifier>,
         node: PublicKey,
@@ -394,6 +421,10 @@ pub enum WitnessesRegisterMessage {
 
 impl Message for WitnessesRegisterMessage {
     fn is_critical(&self) -> bool {
+        #[cfg(feature = "test")]
+        if matches!(self, Self::UpdateTrackerVisibilityBatch { .. }) {
+            return true;
+        }
         matches!(
             self,
             Self::PurgeStorage
@@ -473,6 +504,18 @@ pub enum WitnessesRegisterEvent {
         sn: u64,
         gov_version: u64,
     },
+    /// Test-only bulk visibility seeding, appended last so persisted
+    /// indexes stay stable. Replays exactly like each span alone.
+    #[cfg(feature = "test")]
+    UpdateTrackerVisibilityBatch {
+        subject_id: DigestIdentifier,
+        spans: Vec<(
+            u64,
+            TrackerVisibilityMode,
+            TrackerStoredVisibility,
+            TrackerEventVisibility,
+        )>,
+    },
 }
 
 impl Event for WitnessesRegisterEvent {}
@@ -518,12 +561,13 @@ pub enum WitnessesRegisterResponse {
         gov_version: GovVersionLimit,
     },
     /// Test-only ownership snapshot: actual owner, pending new
-    /// owner, old owners with their last sn, and the stint count.
+    /// owner, old owners with their last sn, and every stint with its
+    /// outcome and boundaries.
     Ownership {
         owner: Option<PublicKey>,
         pending: Option<PublicKey>,
         old_owners: Vec<(PublicKey, u64)>,
-        stints: usize,
+        stints: Vec<(PublicKey, u64, u64, u64, String, u64, u64)>,
     },
     Ok,
 }
@@ -1520,6 +1564,28 @@ impl Handler<Self> for WitnessesRegister {
                     "Tracker visibility updated"
                 );
             }
+            #[cfg(feature = "test")]
+            WitnessesRegisterMessage::UpdateTrackerVisibilityBatch {
+                subject_id,
+                spans,
+            } => {
+                let span_count = spans.len();
+                self.on_event(
+                    WitnessesRegisterEvent::UpdateTrackerVisibilityBatch {
+                        subject_id: subject_id.clone(),
+                        spans,
+                    },
+                    ctx,
+                )
+                .await;
+
+                debug!(
+                    msg_type = "UpdateTrackerVisibilityBatch",
+                    subject_id = %subject_id,
+                    spans = span_count,
+                    "Tracker visibility batch applied"
+                );
+            }
             WitnessesRegisterMessage::Create {
                 subject_id,
                 owner,
@@ -1660,10 +1726,30 @@ impl Handler<Self> for WitnessesRegister {
                             data.actual_new_owner_data
                                 .as_ref()
                                 .map(|(new_owner, _)| new_owner.clone()),
-                            data.ownership_transitions.len(),
+                            data.ownership_transitions
+                                .iter()
+                                .map(|stint| {
+                                    (
+                                        stint.owner.clone(),
+                                        stint.incoming_transfer_sn,
+                                        stint.exit_sn,
+                                        stint.from_sn,
+                                        match stint.outcome {
+                                            OwnershipStintOutcome::Confirmed => {
+                                                "Confirmed".to_owned()
+                                            }
+                                            OwnershipStintOutcome::Rejected => {
+                                                "Rejected".to_owned()
+                                            }
+                                        },
+                                        stint.gov_lo,
+                                        stint.gov_hi,
+                                    )
+                                })
+                                .collect(),
                         )
                     })
-                    .unwrap_or((None, None, 0));
+                    .unwrap_or((None, None, Vec::new()));
 
                 return Ok(WitnessesRegisterResponse::Ownership {
                     owner,
@@ -1891,55 +1977,54 @@ impl Handler<Self> for WitnessesRegister {
                 // Status, limits and cache come from the same ownership
                 // the window is built on: a search over stored data
                 // must never back a window over supplied data.
-                let (status, sn, transfer_sn, clear_sn, ranges) =
-                    if supplied {
-                        self.status_and_window_over_data(
+                let (status, sn, transfer_sn, clear_sn, ranges) = if supplied {
+                    self.status_and_window_over_data(
+                        ctx,
+                        &subject_id,
+                        &data,
+                        node,
+                        namespace,
+                        schema_id,
+                        actual_sn,
+                        OwnerContext {
+                            owner,
+                            gov_version: owner_gov_version,
+                        },
+                    )
+                    .await?
+                } else {
+                    let (status, cached) = self
+                        .query_witness_status(
                             ctx,
-                            &subject_id,
-                            &data,
-                            node,
-                            namespace,
-                            schema_id,
-                            actual_sn,
+                            Some(subject_id.clone()),
+                            node.clone(),
+                            TrackerIdentity {
+                                namespace: namespace.clone(),
+                                schema_id: schema_id.clone(),
+                            },
                             OwnerContext {
                                 owner,
                                 gov_version: owner_gov_version,
                             },
+                            None,
                         )
-                        .await?
-                    } else {
-                        let (status, cached) = self
-                            .query_witness_status(
-                                ctx,
-                                Some(subject_id.clone()),
-                                node.clone(),
-                                TrackerIdentity {
-                                    namespace: namespace.clone(),
-                                    schema_id: schema_id.clone(),
-                                },
-                                OwnerContext {
-                                    owner,
-                                    gov_version: owner_gov_version,
-                                },
-                                None,
-                            )
-                            .await?;
-                        let (sn, transfer_sn, clear_sn, ranges) = self
-                            .build_tracker_window_from_data(
-                                ctx,
-                                &subject_id,
-                                &data,
-                                &node,
-                                TrackerParams {
-                                    namespace,
-                                    schema_id,
-                                    actual_sn,
-                                },
-                                cached,
-                            )
-                            .await?;
-                        (status, sn, transfer_sn, clear_sn, ranges)
-                    };
+                        .await?;
+                    let (sn, transfer_sn, clear_sn, ranges) = self
+                        .build_tracker_window_from_data(
+                            ctx,
+                            &subject_id,
+                            &data,
+                            &node,
+                            TrackerParams {
+                                namespace,
+                                schema_id,
+                                actual_sn,
+                            },
+                            cached,
+                        )
+                        .await?;
+                    (status, sn, transfer_sn, clear_sn, ranges)
+                };
 
                 return Ok(WitnessesRegisterResponse::WitnessStatusAndWindow {
                     status,
@@ -1975,55 +2060,6 @@ impl Handler<Self> for WitnessesRegister {
                     .await?;
 
                 return Ok(WitnessesRegisterResponse::WitnessStatus(status));
-            }
-            WitnessesRegisterMessage::QueryWitnessStatusAndWindowOverLedger {
-                subject_id,
-                ledger,
-                node,
-                namespace,
-                schema_id,
-                actual_sn,
-            } => {
-                let data = match Self::transfer_data_from_ledger(
-                    &subject_id,
-                    &ledger,
-                ) {
-                    Ok(data) => data,
-                    Err(_) => match self.subjects.get(&subject_id) {
-                        Some(data) => data.clone(),
-                        None => {
-                            return Err(ActorError::Functional {
-                                description: format!(
-                                    "Subject data not found for {}",
-                                    subject_id
-                                ),
-                            });
-                        }
-                    },
-                };
-                let (status, sn, transfer_sn, clear_sn, ranges) = self
-                    .status_and_window_over_data(
-                        ctx,
-                        &subject_id,
-                        &data,
-                        node,
-                        namespace,
-                        schema_id,
-                        actual_sn,
-                        OwnerContext {
-                            owner: None,
-                            gov_version: None,
-                        },
-                    )
-                    .await?;
-
-                return Ok(WitnessesRegisterResponse::WitnessStatusAndWindow {
-                    status,
-                    sn,
-                    transfer_sn,
-                    clear_sn,
-                    ranges,
-                });
             }
         };
 
@@ -2410,15 +2446,8 @@ impl PersistentActor for WitnessesRegister {
                         // event: with a pending new owner the request layer
                         // rejects every Fact/Transfer/EOL, so no tracker
                         // event can interleave between Transfer and Confirm.
-                        let from_sn = data
-                            .ownership_transitions
-                            .iter()
-                            .rev()
-                            .find(|stint| {
-                                stint.outcome
-                                    == OwnershipStintOutcome::Confirmed
-                            })
-                            .map_or(0, |stint| stint.exit_sn.saturating_add(1));
+                        let from_sn =
+                            next_from_sn(&data.ownership_transitions, |_| {});
                         data.ownership_transitions.push(OwnershipStint {
                             owner: data.actual_owner.clone(),
                             incoming_transfer_sn: sn.saturating_sub(1),
@@ -2528,15 +2557,8 @@ impl PersistentActor for WitnessesRegister {
                         // between Transfer and Reject while a new owner
                         // is pending, so the rejected transfer is the
                         // immediately preceding SN.
-                        let from_sn = data
-                            .ownership_transitions
-                            .iter()
-                            .rev()
-                            .find(|stint| {
-                                stint.outcome
-                                    == OwnershipStintOutcome::Confirmed
-                            })
-                            .map_or(0, |stint| stint.exit_sn.saturating_add(1));
+                        let from_sn =
+                            next_from_sn(&data.ownership_transitions, |_| {});
                         data.ownership_transitions.push(OwnershipStint {
                             owner: new_owner,
                             incoming_transfer_sn: sn.saturating_sub(1),
@@ -2574,6 +2596,30 @@ impl PersistentActor for WitnessesRegister {
                     );
                 };
             }
+            #[cfg(feature = "test")]
+            WitnessesRegisterEvent::UpdateTrackerVisibilityBatch {
+                subject_id,
+                spans,
+            } => {
+                if let Some(data) = inner.subjects.get_mut(subject_id) {
+                    for (sn, mode, stored_visibility, event_visibility) in spans
+                    {
+                        data.visibility_state.set_mode(*mode);
+                        data.visibility_state.record_event(
+                            *sn,
+                            stored_visibility.clone(),
+                            event_visibility.clone(),
+                        );
+                    }
+                } else {
+                    error!(
+                        msg_type = "UpdateTrackerVisibilityBatch",
+                        event_type = "UpdateTrackerVisibilityBatch",
+                        subject_id = %subject_id,
+                        "Tracker visibility batch ignored because subject was not found"
+                    );
+                }
+            }
         };
 
         Ok(state)
@@ -2589,3 +2635,60 @@ impl PersistentActor for WitnessesRegister {
 }
 
 impl Storable for WitnessesRegister {}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use ave_common::identity::DSAlgorithm;
+
+    fn owner(byte: u8) -> PublicKey {
+        PublicKey::new(DSAlgorithm::Ed25519, vec![byte; 32]).expect("test key")
+    }
+
+    fn stint(
+        exit_sn: u64,
+        outcome: OwnershipStintOutcome,
+        from_sn: u64,
+    ) -> OwnershipStint {
+        OwnershipStint {
+            owner: owner(1),
+            incoming_transfer_sn: exit_sn.saturating_sub(1),
+            exit_sn,
+            outcome,
+            from_sn,
+            gov_lo: 0,
+            gov_hi: exit_sn,
+        }
+    }
+
+    #[test]
+    fn next_from_sn_inspects_one_stint_per_close() {
+        let confirmed = stint(4, OwnershipStintOutcome::Confirmed, 0);
+        let rejects: Vec<OwnershipStint> = (5..=9)
+            .map(|sn| stint(sn, OwnershipStintOutcome::Rejected, 5))
+            .collect();
+        let mut log = vec![confirmed.clone()];
+        log.extend(rejects.iter().cloned());
+        let mut per_close = Vec::new();
+        for _ in 0..5 {
+            let mut visits = 0u64;
+            let from = next_from_sn(&log, |_| visits += 1);
+            assert_eq!(from, 5);
+            per_close.push(visits);
+            log.push(stint(
+                log.len() as u64 + 4,
+                OwnershipStintOutcome::Rejected,
+                from,
+            ));
+        }
+        assert!(
+            per_close.iter().all(|visits| *visits == 1),
+            "every close must inspect exactly one stint, got {per_close:?}"
+        );
+        assert_eq!(
+            per_close.iter().sum::<u64>(),
+            5,
+            "five closes must total five inspections, not triangular"
+        );
+    }
+}

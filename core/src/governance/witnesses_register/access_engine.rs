@@ -1214,17 +1214,10 @@ impl WitnessesRegister {
                                 lo: working.gov_version,
                                 hi: event.gov_version,
                             });
-                            let from_sn = working
-                                .ownership_transitions
-                                .iter()
-                                .rev()
-                                .find(|stint| {
-                                    stint.outcome
-                                        == super::OwnershipStintOutcome::Confirmed
-                                })
-                                .map_or(0, |stint| {
-                                    stint.exit_sn.saturating_add(1)
-                                });
+                            let from_sn = super::next_from_sn(
+                                &working.ownership_transitions,
+                                |_| {},
+                            );
                             working.ownership_transitions.push(
                                 super::OwnershipStint {
                                     owner: working.actual_owner.clone(),
@@ -1256,17 +1249,10 @@ impl WitnessesRegister {
                                 lo: new_gov,
                                 hi: event.gov_version,
                             });
-                            let from_sn = working
-                                .ownership_transitions
-                                .iter()
-                                .rev()
-                                .find(|stint| {
-                                    stint.outcome
-                                        == super::OwnershipStintOutcome::Confirmed
-                                })
-                                .map_or(0, |stint| {
-                                    stint.exit_sn.saturating_add(1)
-                                });
+                            let from_sn = super::next_from_sn(
+                                &working.ownership_transitions,
+                                |_| {},
+                            );
                             working.ownership_transitions.push(
                                 super::OwnershipStint {
                                     owner: new_owner,
