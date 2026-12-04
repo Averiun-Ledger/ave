@@ -7592,6 +7592,95 @@ async fn newest_held_request_round(api: &Api) -> u64 {
     panic!("no held ledger request names the live round");
 }
 
+async fn release_request_generation(
+    api: &Api,
+    governance_id: &DigestIdentifier,
+    generation: u64,
+) {
+    for _ in 0..300 {
+        if api
+            .test_release_held_ledger_request(governance_id.clone(), generation)
+            .await
+            .expect("held request release must be readable")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("held request generation {generation} never appeared");
+}
+
+/// Releases two genuine responses to old supervised requests, then
+/// delivers only the selected generation. The other response and all
+/// unused requests are discarded before the decision is awaited.
+async fn release_real_old_response(
+    api: &Api,
+    governance_id: &DigestIdentifier,
+    inject_tip: u64,
+    generation: u64,
+) {
+    assert!(
+        generation == 1 || generation == 2,
+        "fixture retains exactly generations 1 and 2, got {generation}"
+    );
+    api.test_install_fault(FaultRule {
+        direction: FaultDirection::Inbound,
+        message: FaultMessage::DistributionLedgerRes,
+        peer: None,
+        remaining: None,
+        action: FaultAction::Hold,
+    })
+    .await
+    .unwrap();
+    for old in [1, 2] {
+        release_request_generation(api, governance_id, old).await;
+    }
+    let mut observed = Vec::new();
+    for _ in 0..300 {
+        observed = api
+            .test_held_ledger_response_rounds(governance_id.clone())
+            .await
+            .expect("held responses must be readable");
+        observed.sort_unstable();
+        let expected = vec![
+            (1, Some(inject_tip), (inject_tip + 1) as usize),
+            (2, Some(inject_tip), (inject_tip + 1) as usize),
+        ];
+        if observed == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        observed,
+        vec![
+            (1, Some(inject_tip), (inject_tip + 1) as usize),
+            (2, Some(inject_tip), (inject_tip + 1) as usize),
+        ],
+        "two real old responses must preserve their generations and tip"
+    );
+    assert!(
+        api.test_release_held_ledger_response(
+            governance_id.clone(),
+            generation,
+        )
+        .await
+        .expect("held response release must be readable"),
+        "real response generation {generation} must be released"
+    );
+    let remaining = api
+        .test_held_ledger_response_rounds(governance_id.clone())
+        .await
+        .expect("remaining responses must be readable");
+    let other = if generation == 1 { 2 } else { 1 };
+    assert_eq!(
+        remaining,
+        vec![(other, Some(inject_tip), (inject_tip + 1) as usize)],
+        "only the selected response may leave the hold"
+    );
+    api.test_clear_held_outbound().await.unwrap();
+}
+
 /// Injects an authentic governance batch as a complete response,
 /// addressed to the node-level distributor like any pull response.
 async fn inject_gov_batch(
@@ -7640,6 +7729,64 @@ async fn inject_gov_batch_to(
         },
     );
     api.test_inject_inbound(message, from).await.unwrap();
+}
+
+/// Applies the real SN0–1 prefix to create the contract register and
+/// its deferred markers. The measured batch still contributes SN2+.
+async fn seed_pending_markers(
+    owner: &Api,
+    learner: &Api,
+    governance_id: &DigestIdentifier,
+    generation: u64,
+    worker_path: &str,
+    label: &str,
+) -> Vec<String> {
+    let mut prefix = Vec::new();
+    for sn in 0..=1 {
+        prefix.push(
+            owner
+                .test_get_ledger_event(governance_id.clone(), sn)
+                .await
+                .expect("prefix event must be readable"),
+        );
+    }
+    inject_gov_batch_to(
+        learner,
+        &PublicKey::from_str(owner.public_key()).expect("owner public key"),
+        governance_id.clone(),
+        prefix,
+        true,
+        generation,
+        worker_path.to_owned(),
+    )
+    .await;
+    get_subject(learner, governance_id.clone(), Some(1), true)
+        .await
+        .expect("prefix must apply before marker reads");
+    // This marker matches no schema: the production acquisition pass
+    // clears it without fetching, making baseline cleanup observable.
+    learner
+        .test_set_governance_acquisition_pending(
+            governance_id.clone(),
+            "deferred-cleanup-probe".to_owned(),
+            true,
+        )
+        .await
+        .unwrap();
+    let mut last = Vec::new();
+    for _ in 0..100 {
+        last = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable after genesis");
+        if !last.is_empty() {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "{label}: prefix must create non-empty markers before injection, got {last:?}"
+    );
 }
 
 /// A `DistributionDone` accepted before the stop must still certify
@@ -8146,6 +8293,47 @@ async fn run_stale_boundary_case(
         round - 1,
     )
     .await;
+    // Prove the stale generation was really processed before any
+    // verdict: the batch must be applied and its copy decision
+    // recorded with the injected generation, late and without
+    // fallback. A missing injection cannot satisfy this barrier.
+    if matches!(boundary, Boundary::Below) {
+        get_subject(&learner, governance_id.clone(), Some(last), true)
+            .await
+            .expect("stale below must apply before the verdict");
+    }
+    let mut last_decision = None;
+    for _ in 0..100 {
+        let decisions = learner
+            .test_copy_decisions_with_worker(governance_id.clone(), last)
+            .await
+            .expect("copy decisions must be readable");
+        if let Some(found) =
+            decisions
+                .iter()
+                .find(|(generation, worker, _, late, fallback)| {
+                    *generation == round - 1
+                        && worker.ends_with("/user/node/distributor")
+                        && *late
+                        && !fallback
+                })
+        {
+            last_decision = Some(found.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (decision_generation, _, decision_notified, _, _) = last_decision
+        .expect("stale batch must decide without fallback, no matching decision observed");
+    assert_eq!(
+        decision_generation,
+        round - 1,
+        "{label}: the decision must name the injected stale generation"
+    );
+    assert!(
+        decision_notified,
+        "{label}: the parked updater must still be reachable"
+    );
     // Prove the injected generation matches the stale round: the
     // held request generation must still name the live round.
     let held_round = newest_held_request_round(&learner).await;
@@ -8156,53 +8344,117 @@ async fn run_stale_boundary_case(
     if expect_count > 0 {
         get_subject(&learner, governance_id.clone(), Some(last), true)
             .await
-            .unwrap();
+            .expect("applied tip must be readable");
     }
     learner
         .test_pause_update_retry_exhausted(false)
         .await
         .unwrap();
     if expect_count > 0 {
+        // Wait for the real stop first, then prove the certify path ran:
+        // only the updater's certification clears the pending target.
+        // Poll it bounded so a missing certification fails here with the
+        // last state instead of hiding behind the count wait.
+        wait_update_stop(&learner, &governance_id, label).await;
+        let mut cleared_target = None;
+        for _ in 0..100 {
+            cleared_target = learner
+                .test_update_pending_target(governance_id.clone())
+                .await
+                .expect("pending target must stay readable");
+            if cleared_target == Some(None) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            cleared_target,
+            Some(None),
+            "{label}: certifying must clean the pending target, got {cleared_target:?}"
+        );
         wait_deferred_count(&learner, governance_id.clone(), expect_count)
             .await;
-        // Wait for the real stop before reading the final count, then
-        // reassert it while quiescent.
-        wait_update_stop(&learner, &governance_id, label).await;
+        let cleared_markers = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        assert!(
+            cleared_markers.is_empty(),
+            "{label}: certifying must clear pending markers, got {cleared_markers:?}"
+        );
         for _ in 0..30 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(
                 learner
                     .test_deferred_acquisition_count(governance_id.clone())
                     .await
-                    .unwrap(),
+                    .expect("stable count must be readable"),
                 expect_count,
                 "{label} must stay at exactly {expect_count} while quiescent"
             );
+            assert!(
+                !learner
+                    .test_update_alive(governance_id.clone())
+                    .await
+                    .expect("liveness must stay readable"),
+                "{label} must stay stopped while quiescent"
+            );
         }
+        let requesters = learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("requesters must be readable");
+        assert!(
+            requesters.is_empty(),
+            "{label}: no auxiliary requesters may survive, got {requesters:?}"
+        );
+        node_running(&learner).await.unwrap();
     } else {
         // Negative: wait for the stop first, then prove the zero stays
-        // while stopped. A later genuine retry may restart the sweep
-        // below the target; that new round must still acquire nothing
-        // while its tip stays under the objective, so reassert the
-        // zero and never a positive count instead of pinning death.
+        // while stopped, with markers and target conserved (never
+        // cleaned without a certification). A later genuine retry may
+        // restart the sweep below the target; that new round must still
+        // acquire nothing while its tip stays under the objective.
         wait_update_stop(&learner, &governance_id, label).await;
+        let markers_before = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        let target_before = learner
+            .test_update_pending_target(governance_id.clone())
+            .await
+            .expect("pending target must stay readable");
+        assert_eq!(
+            target_before,
+            Some(Some(target)),
+            "{label}: the pending target must stay pinned at {target}, got {target_before:?}"
+        );
         for _ in 0..30 {
             let count = learner
                 .test_deferred_acquisition_count(governance_id.clone())
                 .await
-                .unwrap_or(0);
+                .expect("stable count must be readable");
             assert_eq!(count, 0, "{label} must acquire nothing");
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let markers = learner
+                .test_governance_pending_acquisitions(governance_id.clone())
+                .await
+                .expect("pending markers must stay readable");
+            assert_eq!(
+                markers, markers_before,
+                "{label}: markers must be conserved without certification"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+    let final_count = learner
+        .test_deferred_acquisition_count(governance_id.clone())
+        .await
+        .expect("final count must be readable");
     assert_eq!(
-        learner
-            .test_deferred_acquisition_count(governance_id.clone())
-            .await
-            .unwrap_or(0),
-        expect_count,
-        "{label} must acquire exactly {expect_count}"
+        final_count, expect_count,
+        "{label} must acquire exactly {expect_count}, got {final_count}"
     );
+    node_running(&learner).await.unwrap();
     for node in nodes.iter_mut() {
         node.token.cancel();
     }
@@ -8210,22 +8462,37 @@ async fn run_stale_boundary_case(
 }
 
 #[test(tokio::test)]
-async fn gov_copy_stale_generation_done_covers_target_boundaries() {
+async fn gov_copy_stale_generation_done_below_target() {
     // Below target: apply under the pinned target, expect no acquisition.
     run_stale_boundary_case(Boundary::Below, 0, "below target").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_stale_generation_done_at_target() {
     // At target: reach the pinned target, expect exactly one.
     run_stale_boundary_case(Boundary::At, 1, "at target").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_stale_generation_done_above_target() {
     // Above target: genuine owner event past the target, expect exactly one.
     run_stale_boundary_case(Boundary::Above, 1, "above target").await;
 }
 
 async fn run_current_case(boundary: Boundary, expect_count: u64, label: &str) {
+    // Freeze generations while the live round decides: a 30s round
+    // cadence keeps the updater in its first round from setup through
+    // the decision barrier, so no retry can advance the generation or
+    // certify by re-read. Budgets are unchanged (3 round retries,
+    // 1 witness retry); only the cadence is stretched past the test.
+    let mut update_sync = fast_update_sync();
+    update_sync.round_retry_interval_secs = 30;
     let (mut nodes, _dirs) =
         create_nodes_and_connections(CreateNodesAndConnectionsConfig {
             bootstrap: vec![vec![]],
             addressable: vec![vec![0]],
             always_accept: true,
-            update_sync: Some(fast_update_sync()),
+            update_sync: Some(update_sync),
             is_service: false,
             ..Default::default()
         })
@@ -8320,9 +8587,26 @@ async fn run_current_case(boundary: Boundary, expect_count: u64, label: &str) {
             owner
                 .test_get_ledger_event(governance_id.clone(), sn)
                 .await
-                .unwrap(),
+                .expect("ledger event must be readable"),
         );
     }
+    // Freeze check: no retry may have advanced the round or moved the
+    // target while the Above fact landed. A re-read would prove the
+    // barrier vacuous, so both must still name the live round.
+    let frozen_round = newest_held_request_round(&learner).await;
+    assert_eq!(
+        frozen_round, live,
+        "{label}: the round must stay frozen at {live}, got {frozen_round}"
+    );
+    let frozen_target = learner
+        .test_update_pending_target(governance_id.clone())
+        .await
+        .expect("pending target must stay readable");
+    assert_eq!(
+        frozen_target,
+        Some(Some(target)),
+        "{label}: the pending target must stay pinned at {target}, got {frozen_target:?}"
+    );
     inject_gov_batch(
         &learner,
         &owner_key,
@@ -8332,66 +8616,176 @@ async fn run_current_case(boundary: Boundary, expect_count: u64, label: &str) {
         live,
     )
     .await;
-    if expect_count > 0 {
-        get_subject(&learner, governance_id.clone(), Some(last), true)
+    // The batch must be applied and its completion recorded with the
+    // live generation before any verdict: a retry re-read or a stale
+    // round must not satisfy this barrier.
+    get_subject(&learner, governance_id.clone(), Some(last), true)
+        .await
+        .expect("the live batch must apply before the verdict");
+    let mut last_decision = None;
+    for _ in 0..100 {
+        let decisions = learner
+            .test_copy_decisions_with_worker(governance_id.clone(), last)
             .await
-            .unwrap();
+            .expect("copy decisions must be readable");
+        if let Some(found) = decisions.iter().find(
+            |(generation, worker, notified, _, fallback)| {
+                *generation == live
+                    && worker.ends_with("/user/node/distributor")
+                    && *notified
+                    && !fallback
+            },
+        ) {
+            last_decision = Some(found.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (decision_generation, _, decision_notified, _, decision_fallback) =
+        last_decision.expect(
+            "live batch must decide with its own generation, no matching decision observed",
+        );
+    assert_eq!(
+        decision_generation, live,
+        "{label}: the decision must name the live round"
+    );
+    assert!(
+        decision_notified,
+        "{label}: the live updater must be notified"
+    );
+    assert!(
+        !decision_fallback,
+        "{label}: the live path never falls back by itself"
+    );
+    // The frozen generation still names the live round after the
+    // decision: no retry advanced it.
+    let settled_round = newest_held_request_round(&learner).await;
+    assert_eq!(
+        settled_round, live,
+        "{label}: the round must still be {live} after the decision, got {settled_round}"
+    );
+    if expect_count > 0 {
+        // The updater must certify itself: no worker fallback ran (the
+        // decision above forbids it) and only the updater clears its
+        // pending target. Poll the cleaned target before the stop so a
+        // missing certification fails fast: a mutant that never
+        // certifies also never stops, and waiting for the stop first
+        // would burn the whole stop budget before reaching this assert.
+        let mut cleared_target = None;
+        for _ in 0..100 {
+            cleared_target = learner
+                .test_update_pending_target(governance_id.clone())
+                .await
+                .expect("pending target must stay readable");
+            if cleared_target == Some(None) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            cleared_target,
+            Some(None),
+            "{label}: certifying must clean the pending target, got {cleared_target:?}"
+        );
+        wait_update_stop(&learner, &governance_id, label).await;
         wait_deferred_count(&learner, governance_id.clone(), expect_count)
             .await;
-        wait_update_stop(&learner, &governance_id, label).await;
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(
-                learner
-                    .test_deferred_acquisition_count(governance_id.clone())
-                    .await
-                    .unwrap(),
-                expect_count,
-                "{label} must stay at exactly {expect_count} while quiescent"
-            );
-            assert!(
-                !learner
-                    .test_update_alive(governance_id.clone())
-                    .await
-                    .unwrap(),
-                "{label} must stay stopped"
-            );
-        }
-    } else {
-        // Below the live target: the updater stays alive through the
-        // decision barrier, proving the partial completion did not
-        // stop it; the zero stays while alive. If a later genuine
-        // retry stops it below the target, the zero must still hold.
-        for _ in 0..30 {
-            assert_eq!(
-                learner
-                    .test_deferred_acquisition_count(governance_id.clone())
-                    .await
-                    .unwrap_or(0),
-                0,
-                "{label} must acquire nothing"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-    assert_eq!(
-        learner
+        let final_count = learner
             .test_deferred_acquisition_count(governance_id.clone())
             .await
-            .unwrap_or(0),
-        expect_count,
-        "{label} must acquire exactly {expect_count}"
-    );
-    if expect_count == 0 {
+            .expect("final count must be readable");
         assert_eq!(
-            learner
+            final_count, expect_count,
+            "{label} must acquire exactly {expect_count}"
+        );
+        let markers_after = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        assert!(
+            markers_after.is_empty(),
+            "{label}: certifying must clear pending markers, got {markers_after:?}"
+        );
+        for _ in 0..30 {
+            let stable_count = learner
                 .test_deferred_acquisition_count(governance_id.clone())
                 .await
-                .unwrap_or(0),
-            0,
-            "{label}: still nothing after the barrier"
+                .expect("stable count must be readable");
+            assert_eq!(
+                stable_count, expect_count,
+                "{label} must stay at exactly {expect_count} while quiescent"
+            );
+            let stable_alive = learner
+                .test_update_alive(governance_id.clone())
+                .await
+                .expect("liveness must stay readable");
+            assert!(!stable_alive, "{label} must stay stopped while quiescent");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        // Below the live target: the updater must still be alive right
+        // after its own Done, proving the partial completion neither
+        // stopped it nor certified. The zero then holds while alive.
+        let alive_after_done = learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .expect("liveness must be readable right after the decision");
+        assert!(
+            alive_after_done,
+            "{label}: the updater must stay alive after a partial completion"
+        );
+        let markers_before = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        for _ in 0..30 {
+            let count = learner
+                .test_deferred_acquisition_count(governance_id.clone())
+                .await
+                .expect("stable count must be readable");
+            assert_eq!(count, 0, "{label} must acquire nothing");
+            let alive = learner
+                .test_update_alive(governance_id.clone())
+                .await
+                .expect("liveness must stay readable");
+            assert!(alive, "{label} must stay alive below the target");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let markers_after = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must stay readable");
+        assert_eq!(
+            markers_after, markers_before,
+            "{label}: markers must be conserved without certification"
+        );
+        let pending_after = learner
+            .test_update_pending_target(governance_id.clone())
+            .await
+            .expect("pending target must stay readable");
+        assert_eq!(
+            pending_after,
+            Some(Some(target)),
+            "{label}: the pending target must stay pinned at {target}, got {pending_after:?}"
         );
     }
+    let final_count = learner
+        .test_deferred_acquisition_count(governance_id.clone())
+        .await
+        .expect("final count must be readable");
+    assert_eq!(
+        final_count, expect_count,
+        "{label} must acquire exactly {expect_count}"
+    );
+    let requesters = learner
+        .test_list_requesters(governance_id.clone())
+        .await
+        .expect("requesters must be readable");
+    assert!(
+        requesters.is_empty(),
+        "{label}: no auxiliary requesters may survive, got {requesters:?}"
+    );
+    node_running(&learner).await.unwrap();
     for node in nodes.iter_mut() {
         node.token.cancel();
     }
@@ -8399,9 +8793,17 @@ async fn run_current_case(boundary: Boundary, expect_count: u64, label: &str) {
 }
 
 #[test(tokio::test)]
-async fn gov_copy_current_generation_done_covers_target() {
+async fn gov_copy_current_below_target_stays_live() {
     run_current_case(Boundary::Below, 0, "current below target").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_current_at_target_acquires() {
     run_current_case(Boundary::At, 1, "current at target").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_current_above_target_acquires() {
     run_current_case(Boundary::Above, 1, "current above target").await;
 }
 
@@ -8516,7 +8918,12 @@ async fn gov_copy_stale_done_propagates_local_sn_error() {
     )
     .await;
     for _ in 0..100 {
-        if learner.test_after_acquire_hold_count().await.unwrap_or(0) >= 1 {
+        if learner
+            .test_after_acquire_hold_count()
+            .await
+            .expect("after-acquire hold must be readable")
+            >= 1
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -8549,7 +8956,7 @@ async fn gov_copy_stale_done_propagates_local_sn_error() {
         if learner
             .test_stale_read_error_count(governance_id.clone())
             .await
-            .unwrap_or(0)
+            .expect("stale read errors must be readable")
             >= 1
         {
             break;
@@ -8575,23 +8982,39 @@ async fn gov_copy_stale_done_propagates_local_sn_error() {
     );
     wait_update_stop(&learner, &governance_id, "error stop").await;
     for _ in 0..30 {
+        let quiescent_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("quiescent count must be readable");
         assert_eq!(
-            learner
-                .test_deferred_acquisition_count(governance_id.clone())
-                .await
-                .unwrap_or(0),
-            0,
+            quiescent_count, 0,
             "a failed local read must not certify while quiescent"
         );
+        let quiescent_alive = learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .expect("liveness must stay readable");
         assert!(
-            !learner
-                .test_update_alive(governance_id.clone())
-                .await
-                .unwrap_or(true),
+            !quiescent_alive,
             "the updater must stay stopped while quiescent"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let final_error_count = learner
+        .test_deferred_acquisition_count(governance_id.clone())
+        .await
+        .expect("final count must be readable");
+    assert_eq!(
+        final_error_count, 0,
+        "a failed local read must never certify, got {final_error_count}"
+    );
+    assert!(
+        !learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .expect("final liveness must be readable"),
+        "the updater must stay stopped at the end"
+    );
     node_running(&learner).await.unwrap();
     for node in nodes.iter_mut() {
         node.token.cancel();
@@ -9439,6 +9862,34 @@ async fn wait_copy_decision(
     );
 }
 
+/// Waits for the generation, not for a particular verdict. Callers then
+/// assert the exact tuple so a wrong classification fails immediately.
+async fn wait_copy_decision_generation(
+    api: &Api,
+    subject: &DigestIdentifier,
+    tip: u64,
+    generation: u64,
+    label: &str,
+) -> Vec<(u64, String, bool, bool, bool)> {
+    let mut last = Vec::new();
+    for _ in 0..100 {
+        last = api
+            .test_copy_decisions_with_worker(subject.clone(), tip)
+            .await
+            .expect("copy decisions must be readable");
+        if last
+            .iter()
+            .any(|(observed, _, _, _, _)| *observed == generation)
+        {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "{label}: generation {generation} never produced a decision at tip {tip}, last={last:?}"
+    );
+}
+
 /// Ordered update-ledger case: pins the supervised target and parks
 /// only the exhausted stop, allowing the batch to apply and queue its
 /// completion before the dead record is confirmed. The copy boundary
@@ -9592,6 +10043,17 @@ async fn run_ordered_batch_first_case(
                 .unwrap(),
         );
     }
+    let markers_before = seed_pending_markers(
+        &owner,
+        &learner,
+        &governance_id,
+        round - 1,
+        &worker_path,
+        label,
+    )
+    .await;
+    ledger.retain(|event| event.sn > 1);
+    assert!(!ledger.is_empty(), "{label}: measured suffix must be new");
     inject_gov_batch_to(
         &learner,
         &owner_key,
@@ -9662,19 +10124,60 @@ async fn run_ordered_batch_first_case(
     if expect_count > 0 {
         get_subject(&learner, governance_id.clone(), Some(inject_tip), true)
             .await
-            .unwrap();
+            .expect("applied tip must be readable");
         wait_deferred_count(&learner, governance_id.clone(), expect_count)
             .await;
+        let markers_after = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        assert!(
+            markers_after.is_empty(),
+            "{label}: certifying must clear pending markers, got {markers_after:?}"
+        );
     }
-    let mut last_count: u64;
+    // Full resource stability: count, markers, attempts and requesters
+    // reasserted every round, so no Above closes after the first
+    // acquisition without proving quiescence.
     for _ in 0..30 {
-        last_count = learner
+        let stable_count = learner
             .test_deferred_acquisition_count(governance_id.clone())
             .await
             .expect("stable count must be readable");
         assert_eq!(
-            last_count, expect_count,
-            "{label} must stay at {expect_count}, got {last_count}"
+            stable_count, expect_count,
+            "{label} must stay at {expect_count}, got {stable_count}"
+        );
+        let stable_markers = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("stable markers must be readable");
+        if expect_count > 0 {
+            assert!(
+                stable_markers.is_empty(),
+                "{label}: markers must stay cleared, got {stable_markers:?}"
+            );
+        } else {
+            assert_eq!(
+                stable_markers, markers_before,
+                "{label}: markers must be conserved without certification"
+            );
+        }
+        assert_eq!(
+            learner
+                .test_active_attempts_len()
+                .await
+                .expect("stable attempts must be readable"),
+            0,
+            "{label}: no copy attempts may survive while quiescent"
+        );
+        assert!(
+            learner
+                .test_list_requesters(governance_id.clone())
+                .await
+                .expect("stable requesters must be readable")
+                .is_empty(),
+            "{label}: no requesters may survive while quiescent"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -9685,6 +10188,14 @@ async fn run_ordered_batch_first_case(
     assert_eq!(
         final_count, expect_count,
         "{label} must acquire exactly {expect_count}, got {final_count}"
+    );
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("final attempts must be readable"),
+        0,
+        "{label}: no copy attempts may survive"
     );
     assert!(
         learner
@@ -9872,6 +10383,17 @@ async fn run_record_first_case(
                 .unwrap(),
         );
     }
+    let markers_before = seed_pending_markers(
+        &owner,
+        &learner,
+        &governance_id,
+        round - 1,
+        &worker_path,
+        label,
+    )
+    .await;
+    ledger.retain(|event| event.sn > 1);
+    assert!(!ledger.is_empty(), "{label}: measured suffix must be new");
     inject_gov_batch_to(
         &learner,
         &owner_key,
@@ -9906,19 +10428,60 @@ async fn run_record_first_case(
     if expect_count > 0 {
         get_subject(&learner, governance_id.clone(), Some(inject_tip), true)
             .await
-            .unwrap();
+            .expect("applied tip must be readable");
         wait_deferred_count(&learner, governance_id.clone(), expect_count)
             .await;
+        let markers_after = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        assert!(
+            markers_after.is_empty(),
+            "{label}: certifying must clear pending markers, got {markers_after:?}"
+        );
     }
-    let mut last_count: u64;
+    // Full resource stability: count, markers, attempts and requesters
+    // reasserted every round, so no Above closes after the first
+    // acquisition without proving quiescence.
     for _ in 0..30 {
-        last_count = learner
+        let stable_count = learner
             .test_deferred_acquisition_count(governance_id.clone())
             .await
             .expect("record-first stable count must be readable");
         assert_eq!(
-            last_count, expect_count,
-            "{label} must stay at {expect_count}, got {last_count}"
+            stable_count, expect_count,
+            "{label} must stay at {expect_count}, got {stable_count}"
+        );
+        let stable_markers = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("stable markers must be readable");
+        if expect_count > 0 {
+            assert!(
+                stable_markers.is_empty(),
+                "{label}: markers must stay cleared, got {stable_markers:?}"
+            );
+        } else {
+            assert_eq!(
+                stable_markers, markers_before,
+                "{label}: markers must be conserved without certification"
+            );
+        }
+        assert_eq!(
+            learner
+                .test_active_attempts_len()
+                .await
+                .expect("stable attempts must be readable"),
+            0,
+            "{label}: no copy attempts may survive while quiescent"
+        );
+        assert!(
+            learner
+                .test_list_requesters(governance_id.clone())
+                .await
+                .expect("stable requesters must be readable")
+                .is_empty(),
+            "{label}: no requesters may survive while quiescent"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -9929,6 +10492,14 @@ async fn run_record_first_case(
     assert_eq!(
         final_count, expect_count,
         "{label} must acquire exactly {expect_count}, got {final_count}"
+    );
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("final attempts must be readable"),
+        0,
+        "{label}: no copy attempts may survive"
     );
     assert!(
         learner
@@ -10082,6 +10653,17 @@ async fn gov_copy_dead_round_record_first_global_above_fallback() {
                 .unwrap(),
         );
     }
+    let markers_before = seed_pending_markers(
+        &owner,
+        &learner,
+        &governance_id,
+        round - 1,
+        "/user/node/distributor",
+        "record-first global above",
+    )
+    .await;
+    ledger.retain(|event| event.sn > 1);
+    assert!(!ledger.is_empty(), "above suffix must be new");
     inject_gov_batch(
         &learner,
         &owner_key,
@@ -10110,13 +10692,86 @@ async fn gov_copy_dead_round_record_first_global_above_fallback() {
     );
     get_subject(&learner, governance_id.clone(), Some(tip_above), true)
         .await
-        .unwrap();
+        .expect("applied tip must be readable");
     wait_deferred_count(&learner, governance_id.clone(), 1).await;
+    let markers_after = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("pending markers must be readable");
+    assert!(
+        markers_after.is_empty(),
+        "record-first global above: certifying must clear pending markers, got {markers_after:?}"
+    );
+    assert!(
+        !markers_before.is_empty(),
+        "record-first global above: the cleared baseline must be non-empty"
+    );
+    // No close after the first acquisition without proving quiescence:
+    // count, markers, attempts and requesters for 30 rounds.
+    for _ in 0..30 {
+        let stable_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("above stable count must be readable");
+        assert_eq!(
+            stable_count, 1,
+            "above must stay at one, got {stable_count}"
+        );
+        let stable_markers = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("stable markers must be readable");
+        assert!(
+            stable_markers.is_empty(),
+            "above markers must stay cleared, got {stable_markers:?}"
+        );
+        assert_eq!(
+            learner
+                .test_active_attempts_len()
+                .await
+                .expect("stable attempts must be readable"),
+            0,
+            "above: no copy attempts may survive while quiescent"
+        );
+        assert!(
+            learner
+                .test_list_requesters(governance_id.clone())
+                .await
+                .expect("stable requesters must be readable")
+                .is_empty(),
+            "above: no requesters may survive while quiescent"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let final_count = learner
         .test_deferred_acquisition_count(governance_id.clone())
         .await
         .expect("above final count must be readable");
     assert_eq!(final_count, 1, "above must acquire once, got {final_count}");
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("final attempts must be readable"),
+        0,
+        "above: no copy attempts may survive"
+    );
+    let final_markers = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("final markers must be readable");
+    assert!(
+        final_markers.is_empty(),
+        "above: markers must remain cleared after stability"
+    );
+    assert!(
+        learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("final requesters must be readable")
+            .is_empty(),
+        "above: no requesters may survive after stability"
+    );
     node_running(&learner).await.unwrap();
     for node in nodes.iter_mut() {
         node.token.cancel();
@@ -10238,6 +10893,10 @@ async fn run_record_first_above_subject() {
         .await
         .unwrap()
         .sn;
+    assert!(
+        tip_above > target,
+        "record-first subject above: extra must advance past {target}"
+    );
     let mut ledger = Vec::new();
     for sn in 0..=tip_above {
         ledger.push(
@@ -10247,6 +10906,17 @@ async fn run_record_first_above_subject() {
                 .unwrap(),
         );
     }
+    let markers_before = seed_pending_markers(
+        &owner,
+        &learner,
+        &governance_id,
+        round - 1,
+        &worker_path,
+        "record-first subject above",
+    )
+    .await;
+    ledger.retain(|event| event.sn > 1);
+    assert!(!ledger.is_empty(), "above suffix must be new");
     inject_gov_batch_to(
         &learner,
         &owner_key,
@@ -10276,8 +10946,81 @@ async fn run_record_first_above_subject() {
     );
     get_subject(&learner, governance_id.clone(), Some(tip_above), true)
         .await
-        .unwrap();
+        .expect("applied tip must be readable");
     wait_deferred_count(&learner, governance_id.clone(), 1).await;
+    let markers_after = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("pending markers must be readable");
+    assert!(
+        markers_after.is_empty(),
+        "record-first subject above: certifying must clear pending markers, got {markers_after:?}"
+    );
+    assert!(
+        !markers_before.is_empty(),
+        "record-first subject above: the cleared baseline must be non-empty"
+    );
+    // No close after the first acquisition without proving quiescence:
+    // count, markers, attempts and requesters for 30 rounds.
+    for _ in 0..30 {
+        let stable_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("above stable count must be readable");
+        assert_eq!(
+            stable_count, 1,
+            "above must stay at one, got {stable_count}"
+        );
+        let stable_markers = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("stable markers must be readable");
+        assert!(
+            stable_markers.is_empty(),
+            "above markers must stay cleared, got {stable_markers:?}"
+        );
+        assert_eq!(
+            learner
+                .test_active_attempts_len()
+                .await
+                .expect("stable attempts must be readable"),
+            0,
+            "above: no copy attempts may survive while quiescent"
+        );
+        assert!(
+            learner
+                .test_list_requesters(governance_id.clone())
+                .await
+                .expect("stable requesters must be readable")
+                .is_empty(),
+            "above: no requesters may survive while quiescent"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("final attempts must be readable"),
+        0,
+        "above: no copy attempts may survive"
+    );
+    let final_markers = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("final markers must be readable");
+    assert!(
+        final_markers.is_empty(),
+        "above: markers must remain cleared after stability"
+    );
+    assert!(
+        learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("final requesters must be readable")
+            .is_empty(),
+        "above: no requesters may survive after stability"
+    );
     node_running(&learner).await.unwrap();
     for node in nodes.iter_mut() {
         node.token.cancel();
@@ -10409,18 +11152,37 @@ async fn run_create_only_case(
     if expect_count > 0 {
         get_subject(&learner, governance_id.clone(), Some(0), true)
             .await
-            .unwrap();
+            .expect("applied genesis must be readable");
         wait_deferred_count(&learner, governance_id.clone(), 1).await;
     }
-    let mut last_count: u64;
+    // Full resource stability for the create-only branch as well:
+    // count, attempts and requesters reasserted every round. Markers
+    // stay out of this cell: no updater ever ran here, so there is no
+    // supervised marker lifecycle to conserve or clean.
     for _ in 0..30 {
-        last_count = learner
+        let stable_count = learner
             .test_deferred_acquisition_count(governance_id.clone())
             .await
             .expect("create-only stable count must be readable");
         assert_eq!(
-            last_count, expect_count,
-            "{label} must stay at {expect_count}, got {last_count}"
+            stable_count, expect_count,
+            "{label} must stay at {expect_count}, got {stable_count}"
+        );
+        assert_eq!(
+            learner
+                .test_active_attempts_len()
+                .await
+                .expect("stable attempts must be readable"),
+            0,
+            "{label}: no copy attempts may survive while quiescent"
+        );
+        assert!(
+            learner
+                .test_list_requesters(governance_id.clone())
+                .await
+                .expect("stable requesters must be readable")
+                .is_empty(),
+            "{label}: no requesters may survive while quiescent"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -10431,6 +11193,14 @@ async fn run_create_only_case(
     assert_eq!(
         final_count, expect_count,
         "{label} must acquire exactly {expect_count}, got {final_count}"
+    );
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("final attempts must be readable"),
+        0,
+        "{label}: no copy attempts may survive create-only"
     );
     // No pending events may survive the Create: the worker must have
     // consumed the genesis-only batch.
@@ -10641,6 +11411,682 @@ async fn gov_copy_dead_round_old_generation_below_silent() {
 #[test(tokio::test)]
 async fn gov_copy_dead_round_old_generation_at_acquires() {
     run_old_generation_case(5, 1, "old generation at").await;
+}
+
+/// Oldest retained generation from a genuine Auth exhaustion.
+/// Record-first: the stop is released and the dead record confirmed on
+/// both workers before the batch arrives, so the worker fallback path
+/// classifies the oldest generation on its own. No test-only record
+/// helper is used: every generation in the snapshot was recorded by
+/// the real retry-budget exhaustion.
+async fn run_real_oldest_case(
+    to_per_subject: bool,
+    boundary: Boundary,
+    expect_count: u64,
+    label: &str,
+) {
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0]],
+            always_accept: true,
+            update_sync: Some(fast_update_sync()),
+            is_service: false,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let learner = nodes[1].api.clone();
+    let owner_key = PublicKey::from_str(owner.public_key()).unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&learner]).await;
+    let learner_key = PublicKey::from_str(learner.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLastEventRes,
+    ] {
+        owner
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(learner_key.clone()),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    for name in ["Learner", "A", "B", "C", "D"] {
+        let key = if name == "Learner" {
+            learner.public_key().to_owned()
+        } else {
+            KeyPair::Ed25519(Ed25519Signer::generate().unwrap())
+                .public_key()
+                .to_string()
+        };
+        let mut member =
+            json!({"members": {"add": [{"name": name, "key": key}]}});
+        if name == "Learner" {
+            member["roles"] =
+                json!({"governance": {"add": {"witness": [name]}}});
+        }
+        emit_fact(&owner, governance_id.clone(), member, true)
+            .await
+            .unwrap();
+    }
+    let worker_path = if to_per_subject {
+        learner
+            .test_ensure_distributor(governance_id.clone())
+            .await
+            .unwrap();
+        format!("/user/node/distributor_{governance_id}")
+    } else {
+        "/user/node/distributor".to_owned()
+    };
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    learner
+        .test_pause_update_retry_exhausted(true)
+        .await
+        .unwrap();
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    wait_update_retry_exhausted(&learner).await;
+    let round = newest_held_request_round(&learner).await;
+    let target = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    wait_pending_target(&learner, &governance_id, target, label).await;
+    assert!(
+        learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .expect("updater must be readable"),
+        "{label}: updater must be alive before the race"
+    );
+    let inject_tip = match boundary {
+        Boundary::Below => target.saturating_sub(1),
+        Boundary::At => target,
+        Boundary::Above => {
+            emit_fact(
+                &owner,
+                governance_id.clone(),
+                json!({"members": {"add": [{"name": "Extra", "key": KeyPair::Ed25519(Ed25519Signer::generate().unwrap()).public_key().to_string()}]}}),
+                true,
+            )
+            .await
+            .unwrap();
+            let tip_above =
+                get_subject(&owner, governance_id.clone(), None, true)
+                    .await
+                    .unwrap()
+                    .sn;
+            assert!(
+                tip_above > target,
+                "{label}: extra fact must advance the tip past {target}"
+            );
+            tip_above
+        }
+    };
+    // Record first: release the stop and wait for the confirmed record
+    // on the target worker before the batch arrives.
+    learner
+        .test_pause_update_retry_exhausted(false)
+        .await
+        .unwrap();
+    wait_update_stopped(&learner, &governance_id, label).await;
+    let first = round.saturating_sub(7).max(1);
+    assert!(
+        first < round,
+        "{label}: exhaustion must record more than the last generation, got round {round}"
+    );
+    let mut snapshot_ok = false;
+    let mut oldest_seen = u64::MAX;
+    for _ in 0..100 {
+        let (_, entries, _, _) = learner
+            .test_dead_round_snapshot(&worker_path)
+            .await
+            .expect("real oldest snapshot must be readable");
+        let mut generations: Vec<u64> = entries
+            .iter()
+            .filter(|(subject, _, entry_target)| {
+                subject == &governance_id.to_string() && *entry_target == target
+            })
+            .map(|(_, generation, _)| *generation)
+            .collect();
+        generations.sort_unstable();
+        if !generations.is_empty() {
+            oldest_seen = generations[0];
+        }
+        let expected: Vec<u64> = (first..=round).collect();
+        if generations == expected {
+            snapshot_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        snapshot_ok,
+        "{label}: worker {worker_path} must record generations {first}..={round} with target {target}, oldest seen {oldest_seen}"
+    );
+    let oldest = first;
+    if matches!(boundary, Boundary::At) {
+        release_real_old_response(&learner, &governance_id, inject_tip, oldest)
+            .await;
+    } else {
+        let mut ledger = Vec::new();
+        for sn in 0..=inject_tip {
+            ledger.push(
+                owner
+                    .test_get_ledger_event(governance_id.clone(), sn)
+                    .await
+                    .expect("ledger event must be readable"),
+            );
+        }
+        inject_gov_batch_to(
+            &learner,
+            &owner_key,
+            governance_id.clone(),
+            ledger,
+            true,
+            oldest,
+            worker_path.clone(),
+        )
+        .await;
+    }
+    // Without a supervisor the worker runs the direct fallback at or
+    // above the recorded target and stays silent below it.
+    let expect_late = expect_count == 0;
+    let expect_fallback = expect_count == 1;
+    let decisions = if matches!(boundary, Boundary::At) {
+        let decisions = wait_copy_decision_generation(
+            &learner,
+            &governance_id,
+            inject_tip,
+            oldest,
+            label,
+        )
+        .await;
+        assert!(
+            decisions
+                .iter()
+                .any(|(observed, _, notified, late, fallback)| {
+                    *observed == oldest
+                        && *notified == false
+                        && *late == expect_late
+                        && *fallback == expect_fallback
+                }),
+            "{label}: real response generation {oldest} misclassified, got {decisions:?}"
+        );
+        decisions
+    } else {
+        wait_copy_decision(
+            &learner,
+            &governance_id,
+            inject_tip,
+            oldest,
+            false,
+            expect_late,
+            expect_fallback,
+            label,
+        )
+        .await
+    };
+    assert!(
+        decisions
+            .iter()
+            .any(|(_, worker, _, _, _)| worker == &worker_path),
+        "{label}: oldest decision must run on {worker_path}, got {decisions:?}"
+    );
+    get_subject(&learner, governance_id.clone(), Some(inject_tip), true)
+        .await
+        .expect("applied tip must be readable");
+    if expect_count > 0 {
+        wait_deferred_count(&learner, governance_id.clone(), expect_count)
+            .await;
+        let markers_after = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        assert!(
+            markers_after.is_empty(),
+            "{label}: fallback acquisition must clear pending markers, got {markers_after:?}"
+        );
+    } else {
+        let markers_before = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        let markers_after = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must stay readable");
+        assert_eq!(
+            markers_after, markers_before,
+            "{label}: markers must be conserved without fallback"
+        );
+    }
+    for _ in 0..30 {
+        let stable_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("stable count must be readable");
+        assert_eq!(
+            stable_count, expect_count,
+            "{label} must stay at {expect_count}, got {stable_count}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let final_count = learner
+        .test_deferred_acquisition_count(governance_id.clone())
+        .await
+        .expect("final count must be readable");
+    assert_eq!(
+        final_count, expect_count,
+        "{label} must acquire exactly {expect_count}, got {final_count}"
+    );
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("active attempts must be readable"),
+        0,
+        "{label}: no copy attempts may survive"
+    );
+    assert!(
+        learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "{label}: no requesters may survive"
+    );
+    node_running(&learner).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_oldest_global_below_silent() {
+    run_real_oldest_case(false, Boundary::Below, 0, "real oldest global below")
+        .await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_oldest_global_at_acquires() {
+    run_real_oldest_case(false, Boundary::At, 1, "real oldest global at").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_oldest_global_above_acquires() {
+    run_real_oldest_case(false, Boundary::Above, 1, "real oldest global above")
+        .await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_oldest_subject_below_silent() {
+    run_real_oldest_case(true, Boundary::Below, 0, "real oldest subject below")
+        .await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_oldest_subject_at_acquires() {
+    run_real_oldest_case(true, Boundary::At, 1, "real oldest subject at").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_oldest_subject_above_acquires() {
+    run_real_oldest_case(true, Boundary::Above, 1, "real oldest subject above")
+        .await;
+}
+
+/// Eight-generation window from a genuine Auth exhaustion: bumping the
+/// round budget pushes the first recorded generation forward, so the
+/// test proves the evicted generation stays fail-closed while the
+/// newest retained one still falls back. Same 1s cadence, only the
+/// round budget grows to reach the window.
+async fn run_real_evicted_case(
+    boundary: Boundary,
+    expect_count: u64,
+    label: &str,
+    retained_control: bool,
+) {
+    let mut update_sync = fast_update_sync();
+    update_sync.max_round_retries = 8;
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0]],
+            always_accept: true,
+            update_sync: Some(update_sync),
+            is_service: false,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let learner = nodes[1].api.clone();
+    let owner_key = PublicKey::from_str(owner.public_key()).unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&learner]).await;
+    let learner_key = PublicKey::from_str(learner.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLastEventRes,
+    ] {
+        owner
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(learner_key.clone()),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [{"name": "Learner", "key": learner.public_key()}]},
+            "roles": {"governance": {"add": {"witness": ["Learner"]}}},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    for name in ["A", "B"] {
+        let key = KeyPair::Ed25519(Ed25519Signer::generate().unwrap())
+            .public_key()
+            .to_string();
+        emit_fact(
+            &owner,
+            governance_id.clone(),
+            serde_json::json!({"members": {"add": [{"name": name, "key": key}]}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    learner
+        .test_pause_update_retry_exhausted(true)
+        .await
+        .unwrap();
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    wait_update_retry_exhausted(&learner).await;
+    let round = newest_held_request_round(&learner).await;
+    let target = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    wait_pending_target(&learner, &governance_id, target, label).await;
+    let inject_tip = match boundary {
+        Boundary::Below => target.saturating_sub(1),
+        Boundary::At => target,
+        Boundary::Above => {
+            emit_fact(
+                &owner,
+                governance_id.clone(),
+                json!({"members": {"add": [{"name": "Extra", "key": KeyPair::Ed25519(Ed25519Signer::generate().unwrap()).public_key().to_string()}]}}),
+                true,
+            )
+            .await
+            .unwrap();
+            let tip_above =
+                get_subject(&owner, governance_id.clone(), None, true)
+                    .await
+                    .unwrap()
+                    .sn;
+            assert!(
+                tip_above > target,
+                "{label}: extra fact must advance the tip past {target}"
+            );
+            tip_above
+        }
+    };
+    learner
+        .test_pause_update_retry_exhausted(false)
+        .await
+        .unwrap();
+    wait_update_stopped(&learner, &governance_id, label).await;
+    // The window keeps the last eight generations: the oldest round
+    // must have been pushed out by the real exhaustion.
+    let first = round.saturating_sub(7).max(1);
+    assert!(
+        first > 1,
+        "{label}: window must evict generation 1, got round {round}"
+    );
+    let evicted = first - 1;
+    let mut window_ok = false;
+    for _ in 0..100 {
+        let (_, entries, _, _) = learner
+            .test_dead_round_snapshot("/user/node/distributor")
+            .await
+            .expect("evicted window snapshot must be readable");
+        let mut generations: Vec<u64> = entries
+            .iter()
+            .filter(|(subject, _, entry_target)| {
+                subject == &governance_id.to_string() && *entry_target == target
+            })
+            .map(|(_, generation, _)| *generation)
+            .collect();
+        generations.sort_unstable();
+        let expected: Vec<u64> = (first..=round).collect();
+        if generations == expected && generations.len() == 8 {
+            window_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        window_ok,
+        "{label}: worker must hold exactly generations {first}..={round} with target {target}"
+    );
+    let injected_preview = if retained_control { round } else { evicted };
+    if matches!(boundary, Boundary::At) {
+        assert!(
+            !retained_control,
+            "{label}: the real-response At case covers the evicted generation"
+        );
+        release_real_old_response(
+            &learner,
+            &governance_id,
+            inject_tip,
+            injected_preview,
+        )
+        .await;
+    } else {
+        let mut ledger = Vec::new();
+        for sn in 0..=inject_tip {
+            ledger.push(
+                owner
+                    .test_get_ledger_event(governance_id.clone(), sn)
+                    .await
+                    .expect("ledger event must be readable"),
+            );
+        }
+        inject_gov_batch(
+            &learner,
+            &owner_key,
+            governance_id.clone(),
+            ledger,
+            true,
+            injected_preview,
+        )
+        .await;
+    }
+    // The retained newest generation still falls back above the
+    // target; the evicted one means unknown: late at any tip, never a
+    // fallback, even above the recorded target.
+    let injected = injected_preview;
+    let expect_late = !retained_control;
+    let expect_fallback = retained_control;
+    let decisions = if matches!(boundary, Boundary::At) {
+        let decisions = wait_copy_decision_generation(
+            &learner,
+            &governance_id,
+            inject_tip,
+            injected,
+            label,
+        )
+        .await;
+        assert!(
+            decisions
+                .iter()
+                .any(|(observed, _, notified, late, fallback)| {
+                    *observed == injected
+                        && *notified == false
+                        && *late == expect_late
+                        && *fallback == expect_fallback
+                }),
+            "{label}: evicted response generation {injected} misclassified, got {decisions:?}"
+        );
+        decisions
+    } else {
+        wait_copy_decision(
+            &learner,
+            &governance_id,
+            inject_tip,
+            injected,
+            false,
+            expect_late,
+            expect_fallback,
+            label,
+        )
+        .await
+    };
+    assert!(
+        decisions
+            .iter()
+            .any(|(_, worker, _, _, _)| worker == "/user/node/distributor"),
+        "{label}: decision must run on the global worker, got {decisions:?}"
+    );
+    get_subject(&learner, governance_id.clone(), Some(inject_tip), true)
+        .await
+        .expect("applied tip must be readable");
+    if retained_control {
+        wait_deferred_count(&learner, governance_id.clone(), expect_count)
+            .await;
+        let markers_after = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        assert!(
+            markers_after.is_empty(),
+            "{label}: fallback acquisition must clear pending markers, got {markers_after:?}"
+        );
+    } else {
+        let markers_before = learner
+            .test_governance_pending_acquisitions(governance_id.clone())
+            .await
+            .expect("pending markers must be readable");
+        for _ in 0..30 {
+            let stable_count = learner
+                .test_deferred_acquisition_count(governance_id.clone())
+                .await
+                .expect("stable count must be readable");
+            assert_eq!(
+                stable_count, expect_count,
+                "{label} must stay at {expect_count}, got {stable_count}"
+            );
+            let markers = learner
+                .test_governance_pending_acquisitions(governance_id.clone())
+                .await
+                .expect("pending markers must stay readable");
+            assert_eq!(
+                markers, markers_before,
+                "{label}: markers must be conserved without fallback"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    if retained_control {
+        for _ in 0..30 {
+            let stable_count = learner
+                .test_deferred_acquisition_count(governance_id.clone())
+                .await
+                .expect("stable count must be readable");
+            assert_eq!(
+                stable_count, expect_count,
+                "{label} must stay at {expect_count}, got {stable_count}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let final_count = learner
+        .test_deferred_acquisition_count(governance_id.clone())
+        .await
+        .expect("final count must be readable");
+    assert_eq!(
+        final_count, expect_count,
+        "{label} must acquire exactly {expect_count}, got {final_count}"
+    );
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("active attempts must be readable"),
+        0,
+        "{label}: no copy attempts may survive"
+    );
+    assert!(
+        learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "{label}: no requesters may survive"
+    );
+    node_running(&learner).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_evicted_below_silent() {
+    run_real_evicted_case(Boundary::Below, 0, "real evicted below", false)
+        .await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_evicted_at_silent() {
+    run_real_evicted_case(Boundary::At, 0, "real evicted at", false).await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_evicted_above_silent() {
+    run_real_evicted_case(Boundary::Above, 0, "real evicted above", false)
+        .await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_real_window_newest_above_acquires() {
+    // Same eight-generation window: the newest retained generation
+    // keeps the direct fallback above the target.
+    run_real_evicted_case(Boundary::Above, 1, "real window newest above", true)
+        .await;
 }
 
 /// Reincarnation: two incarnations reuse generation 1 with growing
@@ -10962,6 +12408,666 @@ async fn gov_copy_dead_round_reincarnation_keeps_target_isolation() {
     join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
 }
 
+/// Reincarnation with two genuine incarnations, alive window: after the
+/// first real exhaustion and stop, a second `update_subject` opens a new
+/// incarnation reusing generation 1 with a larger target. The production
+/// Run clears the dead records, so an old batch reaching the first
+/// target while the second round is alive finds no record: late and
+/// without fallback, updater alive, zero acquisitions.
+async fn run_reincarnation_alive_case(to_per_subject: bool, label: &str) {
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0]],
+            always_accept: true,
+            update_sync: Some(fast_update_sync()),
+            is_service: false,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let learner = nodes[1].api.clone();
+    let owner_key = PublicKey::from_str(owner.public_key()).unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&learner]).await;
+    let learner_key = PublicKey::from_str(learner.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLastEventRes,
+    ] {
+        owner
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(learner_key.clone()),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [{"name": "Learner", "key": learner.public_key()}]},
+            "roles": {"governance": {"add": {"witness": ["Learner"]}}},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    for name in ["A", "B"] {
+        let key = KeyPair::Ed25519(Ed25519Signer::generate().unwrap())
+            .public_key()
+            .to_string();
+        emit_fact(
+            &owner,
+            governance_id.clone(),
+            serde_json::json!({"members": {"add": [{"name": name, "key": key}]}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    let worker_path = if to_per_subject {
+        learner
+            .test_ensure_distributor(governance_id.clone())
+            .await
+            .unwrap();
+        format!("/user/node/distributor_{governance_id}")
+    } else {
+        "/user/node/distributor".to_owned()
+    };
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    learner
+        .test_pause_update_retry_exhausted(true)
+        .await
+        .unwrap();
+    // First incarnation: genuine exhaustion with target tip1.
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    wait_update_retry_exhausted(&learner).await;
+    let tip1 = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    wait_pending_target(&learner, &governance_id, tip1, label).await;
+    learner
+        .test_pause_update_retry_exhausted(false)
+        .await
+        .unwrap();
+    wait_update_stopped(&learner, &governance_id, label).await;
+    let clear_paths: Vec<String> = if to_per_subject {
+        vec![
+            "/user/node/distributor".to_owned(),
+            format!("/user/node/distributor_{governance_id}"),
+        ]
+    } else {
+        vec!["/user/node/distributor".to_owned()]
+    };
+    // Clear must start from real retained state, never from an already
+    // empty snapshot. Each existing worker must expose the first stop.
+    for path in &clear_paths {
+        let mut before_clear = Vec::new();
+        for _ in 0..100 {
+            let (_, entries, _, _) = learner
+                .test_dead_round_snapshot(path)
+                .await
+                .expect("pre-clear snapshot must be readable");
+            if entries.iter().any(|(subject, _, target)| {
+                subject == &governance_id.to_string() && *target == tip1
+            }) {
+                before_clear = entries;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            before_clear.iter().any(|(subject, _, target)| {
+                subject == &governance_id.to_string() && *target == tip1
+            }),
+            "{label}: worker {path} must retain tip1 records before Clear, got {before_clear:?}"
+        );
+    }
+    // Second incarnation reuses generation 1 with a larger target.
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({"members": {"add": [{"name": "Extra", "key": KeyPair::Ed25519(Ed25519Signer::generate().unwrap()).public_key().to_string()}]}}),
+        true,
+    )
+    .await
+    .unwrap();
+    let tip2 = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    assert!(
+        tip2 > tip1,
+        "{label}: second incarnation must advance the tip"
+    );
+    learner
+        .test_pause_update_retry_exhausted(true)
+        .await
+        .unwrap();
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    // The new Run must clear the old records before any old answer
+    // arrives, and pin the new target while alive.
+    wait_pending_target(&learner, &governance_id, tip2, label).await;
+    let mut clear_ok = false;
+    for _ in 0..100 {
+        let mut still_there = false;
+        for path in &clear_paths {
+            let (_, entries, _, _) = learner
+                .test_dead_round_snapshot(path)
+                .await
+                .expect("clear snapshot must be readable");
+            if entries
+                .iter()
+                .any(|(subject, _, _)| subject == &governance_id.to_string())
+            {
+                still_there = true;
+                break;
+            }
+        }
+        if !still_there {
+            clear_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        clear_ok,
+        "{label}: ClearDeadSupervisedRounds must be processed before any old answer"
+    );
+    assert!(
+        learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .expect("updater must be readable"),
+        "{label}: second round must be alive"
+    );
+    // Old batch reaching the first target while the second round is
+    // alive: unknown after the clear, so late without fallback. The
+    // updater shares the generation number and is notified, but the
+    // partial tip keeps it alive without certifying.
+    let mut ledger_old = Vec::new();
+    for sn in 0..=tip1 {
+        ledger_old.push(
+            owner
+                .test_get_ledger_event(governance_id.clone(), sn)
+                .await
+                .expect("ledger event must be readable"),
+        );
+    }
+    inject_gov_batch_to(
+        &learner,
+        &owner_key,
+        governance_id.clone(),
+        ledger_old,
+        true,
+        1,
+        worker_path.clone(),
+    )
+    .await;
+    let decisions =
+        wait_copy_decision_generation(&learner, &governance_id, tip1, 1, label)
+            .await;
+    assert!(
+        decisions
+            .iter()
+            .any(|(generation, _, notified, late, fallback)| {
+                *generation == 1 && *notified && *late && !*fallback
+            }),
+        "{label}: old batch must stay late without fallback after Clear, got {decisions:?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .any(|(_, worker, _, _, _)| worker == &worker_path),
+        "{label}: old decision must run on {worker_path}, got {decisions:?}"
+    );
+    get_subject(&learner, governance_id.clone(), Some(tip1), true)
+        .await
+        .expect("applied tip must be readable");
+    assert!(
+        learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .expect("updater must stay readable"),
+        "{label}: second round must stay alive below its target"
+    );
+    let markers_before = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("pending markers must be readable");
+    for _ in 0..30 {
+        let stable_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("stable count must be readable");
+        assert_eq!(
+            stable_count, 0,
+            "{label} must acquire nothing, got {stable_count}"
+        );
+        let alive = learner
+            .test_update_alive(governance_id.clone())
+            .await
+            .expect("liveness must stay readable");
+        assert!(alive, "{label}: second round must stay alive");
+        assert_eq!(
+            learner
+                .test_active_attempts_len()
+                .await
+                .expect("stable attempts must be readable"),
+            0,
+            "{label}: no attempts may remain during stability"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let markers_after = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("pending markers must stay readable");
+    assert_eq!(
+        markers_after, markers_before,
+        "{label}: markers must be conserved without fallback"
+    );
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("final attempts must be readable"),
+        0,
+        "{label}: no attempts may survive stability"
+    );
+    assert!(
+        learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "{label}: no requesters may survive"
+    );
+    node_running(&learner).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_reincarnation_alive_global_stays_silent() {
+    run_reincarnation_alive_case(false, "reincarnation alive global").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_reincarnation_alive_subject_stays_silent() {
+    run_reincarnation_alive_case(true, "reincarnation alive subject").await;
+}
+
+/// Reincarnation with two genuine stops: after the second real
+/// exhaustion the snapshot holds a single target generation, the old
+/// batch stays silent through a new per-subject delivery barrier, and
+/// the authentic second target acquires exactly once.
+async fn run_reincarnation_second_stop_case(label: &str) {
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0]],
+            always_accept: true,
+            update_sync: Some(fast_update_sync()),
+            is_service: false,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let learner = nodes[1].api.clone();
+    let owner_key = PublicKey::from_str(owner.public_key()).unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&learner]).await;
+    let learner_key = PublicKey::from_str(learner.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLastEventRes,
+    ] {
+        owner
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(learner_key.clone()),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [{"name": "Learner", "key": learner.public_key()}]},
+            "roles": {"governance": {"add": {"witness": ["Learner"]}}},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    for name in ["A", "B"] {
+        let key = KeyPair::Ed25519(Ed25519Signer::generate().unwrap())
+            .public_key()
+            .to_string();
+        emit_fact(
+            &owner,
+            governance_id.clone(),
+            serde_json::json!({"members": {"add": [{"name": name, "key": key}]}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    let subject_path = format!("/user/node/distributor_{governance_id}");
+    learner
+        .test_ensure_distributor(governance_id.clone())
+        .await
+        .unwrap();
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    learner
+        .test_pause_update_retry_exhausted(true)
+        .await
+        .unwrap();
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    wait_update_retry_exhausted(&learner).await;
+    let tip1 = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    wait_pending_target(&learner, &governance_id, tip1, label).await;
+    learner
+        .test_pause_update_retry_exhausted(false)
+        .await
+        .unwrap();
+    wait_update_stopped(&learner, &governance_id, label).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({"members": {"add": [{"name": "Extra", "key": KeyPair::Ed25519(Ed25519Signer::generate().unwrap()).public_key().to_string()}]}}),
+        true,
+    )
+    .await
+    .unwrap();
+    let tip2 = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    assert!(
+        tip2 > tip1,
+        "{label}: second incarnation must advance the tip"
+    );
+    learner
+        .test_pause_update_retry_exhausted(true)
+        .await
+        .unwrap();
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    wait_pending_target(&learner, &governance_id, tip2, label).await;
+    let mut clear_ok = false;
+    for _ in 0..100 {
+        let mut still_there = false;
+        for path in ["/user/node/distributor", &subject_path] {
+            let (_, entries, _, _) = learner
+                .test_dead_round_snapshot(path)
+                .await
+                .expect("clear snapshot must be readable");
+            if entries
+                .iter()
+                .any(|(subject, _, _)| subject == &governance_id.to_string())
+            {
+                still_there = true;
+                break;
+            }
+        }
+        if !still_there {
+            clear_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        clear_ok,
+        "{label}: ClearDeadSupervisedRounds must be processed before the second exhaustion"
+    );
+    // Second genuine exhaustion with the new target.
+    let holds_before = learner
+        .test_update_retry_exhausted_hold_count()
+        .await
+        .expect("exhausted holds must be readable");
+    let mut parked_twice = false;
+    for _ in 0..450 {
+        let holds = learner
+            .test_update_retry_exhausted_hold_count()
+            .await
+            .expect("exhausted holds must stay readable");
+        if holds > holds_before {
+            parked_twice = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        parked_twice,
+        "{label}: second incarnation must park at exhaustion, holds stayed {holds_before}"
+    );
+    let round2 = newest_held_request_round(&learner).await;
+    learner
+        .test_pause_update_retry_exhausted(false)
+        .await
+        .unwrap();
+    wait_update_stopped(&learner, &governance_id, label).await;
+    // Single target generation: the old target must be gone from both
+    // workers, every recorded generation pins the new one.
+    let first2 = round2.saturating_sub(7).max(1);
+    let mut single_ok = false;
+    for _ in 0..100 {
+        let mut ok = true;
+        for path in ["/user/node/distributor", &subject_path] {
+            let (_, entries, _, _) = learner
+                .test_dead_round_snapshot(path)
+                .await
+                .expect("second-stop snapshot must be readable");
+            let mut generations: Vec<u64> = Vec::new();
+            for (subject, generation, entry_target) in &entries {
+                if subject == &governance_id.to_string() {
+                    if *entry_target != tip2 {
+                        ok = false;
+                        break;
+                    }
+                    generations.push(*generation);
+                }
+            }
+            if !ok {
+                break;
+            }
+            generations.sort_unstable();
+            let expected: Vec<u64> = (first2..=round2).collect();
+            if generations != expected {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            single_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        single_ok,
+        "{label}: both workers must pin only generations {first2}..={round2} to {tip2}"
+    );
+    // Repeat the old tip through a new per-subject delivery barrier:
+    // unknown after the clear and below the new target, no fallback.
+    let mut ledger_old = Vec::new();
+    for sn in 0..=tip1 {
+        ledger_old.push(
+            owner
+                .test_get_ledger_event(governance_id.clone(), sn)
+                .await
+                .expect("ledger event must be readable"),
+        );
+    }
+    inject_gov_batch_to(
+        &learner,
+        &owner_key,
+        governance_id.clone(),
+        ledger_old,
+        true,
+        1,
+        subject_path.clone(),
+    )
+    .await;
+    let repeat_decisions = wait_copy_decision(
+        &learner,
+        &governance_id,
+        tip1,
+        1,
+        false,
+        true,
+        false,
+        label,
+    )
+    .await;
+    assert!(
+        repeat_decisions
+            .iter()
+            .any(|(_, worker, _, _, _)| worker == &subject_path),
+        "{label}: repeat must run on {subject_path}, got {repeat_decisions:?}"
+    );
+    get_subject(&learner, governance_id.clone(), Some(tip1), true)
+        .await
+        .expect("applied tip must be readable");
+    assert_eq!(
+        learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("repeat count must be readable"),
+        0,
+        "{label}: old tip must not acquire after the second stop"
+    );
+    // Authentic second target acquires exactly once, on its own
+    // generation and tip, without reusing a historic decision. Only
+    // the not-yet-applied suffix travels: the old repeat already
+    // landed the prefix, so a full re-inject would be discarded as a
+    // duplicate instead of proving the new delivery.
+    let mut ledger_new = Vec::new();
+    for sn in (tip1 + 1)..=tip2 {
+        ledger_new.push(
+            owner
+                .test_get_ledger_event(governance_id.clone(), sn)
+                .await
+                .expect("ledger event must be readable"),
+        );
+    }
+    assert!(
+        !ledger_new.is_empty(),
+        "{label}: authentic suffix must not be empty"
+    );
+    inject_gov_batch(
+        &learner,
+        &owner_key,
+        governance_id.clone(),
+        ledger_new,
+        true,
+        round2,
+    )
+    .await;
+    let new_decisions = wait_copy_decision(
+        &learner,
+        &governance_id,
+        tip2,
+        round2,
+        false,
+        false,
+        true,
+        label,
+    )
+    .await;
+    assert!(
+        new_decisions
+            .iter()
+            .any(|(_, worker, _, _, _)| worker == "/user/node/distributor"),
+        "{label}: authentic target must run on the global worker, got {new_decisions:?}"
+    );
+    get_subject(&learner, governance_id.clone(), Some(tip2), true)
+        .await
+        .expect("authentic tip must be readable");
+    wait_deferred_count(&learner, governance_id.clone(), 1).await;
+    let markers_after = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("pending markers must be readable");
+    assert!(
+        markers_after.is_empty(),
+        "{label}: authentic acquisition must clear pending markers, got {markers_after:?}"
+    );
+    for _ in 0..30 {
+        let stable_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("stable count must be readable");
+        assert_eq!(
+            stable_count, 1,
+            "{label} must stay at one, got {stable_count}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("active attempts must be readable"),
+        0,
+        "{label}: no copy attempts may survive"
+    );
+    assert!(
+        learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "{label}: no requesters may survive"
+    );
+    node_running(&learner).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_reincarnation_second_stop_repeats_silent_acquires_new() {
+    run_reincarnation_second_stop_case("reincarnation second stop").await;
+}
+
+/// Per-subject worker absent: without EnsureDistributor the
+
 /// Per-subject worker absent: without EnsureDistributor the
 /// per-subject path has no actor and no record. A batch addressed
 /// there must not acquire, must not create resources and must leave
@@ -11101,6 +13207,252 @@ async fn gov_copy_dead_round_subject_worker_absent_stays_silent() {
         node.token.cancel();
     }
     join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+/// Absent per-subject worker with a never-recorded generation: the batch
+/// addressed to the missing worker falls through to the global worker on
+/// the real inbound path, which classifies it unknown fail-closed. The
+/// decision must name the global worker, the per-subject worker must
+/// stay absent and record-less, and no fallback may run below, at or
+/// above the tip.
+async fn run_absent_unknown_case(boundary: Boundary, label: &str) {
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0]],
+            always_accept: true,
+            update_sync: Some(fast_update_sync()),
+            is_service: false,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let learner = nodes[1].api.clone();
+    let owner_key = PublicKey::from_str(owner.public_key()).unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&learner]).await;
+    assert!(
+        !learner
+            .test_has_distributor(governance_id.clone())
+            .await
+            .unwrap(),
+        "{label}: per-subject worker must start absent"
+    );
+    let learner_key = PublicKey::from_str(learner.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLastEventRes,
+    ] {
+        owner
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(learner_key.clone()),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [{"name": "Learner", "key": learner.public_key()}]},
+            "roles": {"governance": {"add": {"witness": ["Learner"]}}},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    for name in ["A", "B"] {
+        let key = KeyPair::Ed25519(Ed25519Signer::generate().unwrap())
+            .public_key()
+            .to_string();
+        emit_fact(
+            &owner,
+            governance_id.clone(),
+            serde_json::json!({"members": {"add": [{"name": name, "key": key}]}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    // Record-first without ever creating the per-subject worker: the
+    // learner gets a governance view (needed to authorize the batch)
+    // while its ledger stays empty and the subject path stays absent.
+    // The global worker records the real exhaustion.
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    learner
+        .test_pause_update_retry_exhausted(true)
+        .await
+        .unwrap();
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    wait_update_retry_exhausted(&learner).await;
+    let tip = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    wait_pending_target(&learner, &governance_id, tip, label).await;
+    learner
+        .test_pause_update_retry_exhausted(false)
+        .await
+        .unwrap();
+    wait_update_stopped(&learner, &governance_id, label).await;
+    assert!(
+        !learner
+            .test_has_distributor(governance_id.clone())
+            .await
+            .unwrap(),
+        "{label}: per-subject worker must stay absent through the exhaustion"
+    );
+    let inject_tip = match boundary {
+        Boundary::Below => tip.saturating_sub(1),
+        Boundary::At => tip,
+        Boundary::Above => {
+            emit_fact(
+                &owner,
+                governance_id.clone(),
+                json!({"members": {"add": [{"name": "Extra", "key": KeyPair::Ed25519(Ed25519Signer::generate().unwrap()).public_key().to_string()}]}}),
+                true,
+            )
+            .await
+            .unwrap();
+            let tip_above =
+                get_subject(&owner, governance_id.clone(), None, true)
+                    .await
+                    .unwrap()
+                    .sn;
+            assert!(
+                tip_above > tip,
+                "{label}: extra fact must advance the tip past {tip}"
+            );
+            tip_above
+        }
+    };
+    // A generation no round ever recorded: unknown on every worker.
+    // The batch travels the real inbound path addressed to the absent
+    // per-subject worker and must fall through to the global one.
+    let unknown_generation = 50u64;
+    let mut ledger = Vec::new();
+    for sn in 0..=inject_tip {
+        ledger.push(
+            owner
+                .test_get_ledger_event(governance_id.clone(), sn)
+                .await
+                .unwrap(),
+        );
+    }
+    let receiver =
+        PublicKey::from_str(learner.public_key()).expect("node public key");
+    let message = NetworkMessage::new(
+        ComunicateInfo {
+            request_id: String::new(),
+            version: unknown_generation,
+            receiver,
+            receiver_actor: format!("/user/node/distributor_{governance_id}"),
+        },
+        ActorMessage::DistributionLedgerRes {
+            ledger,
+            is_all: true,
+            transfer_event: None,
+            expected_governance_id: Some(governance_id.clone()),
+        },
+    );
+    learner
+        .test_inject_inbound(message, &owner_key)
+        .await
+        .unwrap();
+    // The real decision runs on the global fallback worker, late
+    // without fallback; nothing may be attributed to the absent path.
+    let decisions = wait_copy_decision(
+        &learner,
+        &governance_id,
+        inject_tip,
+        unknown_generation,
+        false,
+        true,
+        false,
+        label,
+    )
+    .await;
+    assert!(
+        decisions
+            .iter()
+            .any(|(_, worker, _, _, _)| worker == "/user/node/distributor"),
+        "{label}: unknown decision must run on the global worker, got {decisions:?}"
+    );
+    assert!(
+        !decisions.iter().any(|(_, worker, _, _, _)| worker
+            == &format!("/user/node/distributor_{governance_id}")),
+        "{label}: absent path must decide nothing, got {decisions:?}"
+    );
+    get_subject(&learner, governance_id.clone(), Some(inject_tip), true)
+        .await
+        .expect("applied tip must be readable");
+    for _ in 0..30 {
+        let stable_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("stable count must be readable");
+        assert_eq!(
+            stable_count, 0,
+            "{label} must acquire nothing, got {stable_count}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !learner
+            .test_has_distributor(governance_id.clone())
+            .await
+            .unwrap()
+            || learner
+                .test_dead_round_snapshot(&format!(
+                    "/user/node/distributor_{governance_id}"
+                ))
+                .await
+                .expect("per-subject snapshot must be readable")
+                .3
+                == 0,
+        "{label}: per-subject worker must stay absent or record-less"
+    );
+    assert!(
+        learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "{label}: no requesters may survive"
+    );
+    node_running(&learner).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_absent_unknown_below_silent() {
+    run_absent_unknown_case(Boundary::Below, "absent unknown below").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_absent_unknown_at_silent() {
+    run_absent_unknown_case(Boundary::At, "absent unknown at").await;
+}
+
+#[test(tokio::test)]
+async fn gov_copy_absent_unknown_above_silent() {
+    run_absent_unknown_case(Boundary::Above, "absent unknown above").await;
 }
 
 /// Per-subject record missing while global is known: the per-subject
@@ -12717,6 +15069,380 @@ async fn gov_copy_dead_round_evicts_oldest_subject_fail_closed() {
             .expect("requesters must be readable")
             .is_empty(),
         "no auxiliary requesters may survive the evicted subject run"
+    );
+    node_running(&learner).await.unwrap();
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+/// Real 256-subject eviction and reinsertion in one fixture: a genuine
+/// exhaustion records the real subject, 256 fake records evict it
+/// (absence proven, zero appearances, order without it), an evicted
+/// below-tip batch stays fail-closed, then a real reinsertion restores
+/// exactly one entry with the right target at the tail while the
+/// window stays at 256, and the suffix at the target acquires once.
+#[test(tokio::test)]
+async fn gov_copy_real_256_reinsert_acquires_at_target() {
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0]],
+            always_accept: true,
+            update_sync: Some(fast_update_sync()),
+            is_service: false,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let learner = nodes[1].api.clone();
+    let owner_key = PublicKey::from_str(owner.public_key()).unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&learner]).await;
+    let learner_key = PublicKey::from_str(learner.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLastEventRes,
+    ] {
+        owner
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(learner_key.clone()),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [{"name": "Learner", "key": learner.public_key()}]},
+            "roles": {"governance": {"add": {"witness": ["Learner"]}}},
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    for name in ["A", "B"] {
+        let key = KeyPair::Ed25519(Ed25519Signer::generate().unwrap())
+            .public_key()
+            .to_string();
+        emit_fact(
+            &owner,
+            governance_id.clone(),
+            serde_json::json!({"members": {"add": [{"name": name, "key": key}]}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    learner
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::DistributionLedgerReq,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    learner
+        .test_pause_update_retry_exhausted(true)
+        .await
+        .unwrap();
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    wait_update_retry_exhausted(&learner).await;
+    let tip = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    wait_pending_target(&learner, &governance_id, tip, "256 setup").await;
+    learner
+        .test_pause_update_retry_exhausted(false)
+        .await
+        .unwrap();
+    wait_update_stopped(&learner, &governance_id, "256 setup").await;
+    // Real record first: the genuine exhaustion must be visible before
+    // any fake lands.
+    let mut real_ok = false;
+    for _ in 0..100 {
+        let (_, entries, _, _) = learner
+            .test_dead_round_snapshot("/user/node/distributor")
+            .await
+            .expect("real record must be readable");
+        if entries.iter().any(|(subject, _, entry_target)| {
+            subject == &governance_id.to_string() && *entry_target == tip
+        }) {
+            real_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(real_ok, "real subject must be recorded with target {tip}");
+    // 256 fakes evict the real subject through the real worker path.
+    for i in 0..256u32 {
+        let mut bytes = vec![0u8; 32];
+        bytes[0] = (i & 0xff) as u8;
+        bytes[1] = ((i >> 8) & 0xff) as u8;
+        bytes[2] = 0xff;
+        let fake = ave_common::identity::DigestIdentifier::new(
+            ave_common::identity::HashAlgorithm::Blake3,
+            bytes,
+        )
+        .unwrap();
+        learner
+            .test_note_dead_supervised_round(fake, 1, 1)
+            .await
+            .unwrap();
+    }
+    let mut evicted_ok = false;
+    let mut evicted_order = Vec::new();
+    for _ in 0..100 {
+        let (_, entries, order, total) = learner
+            .test_dead_round_snapshot("/user/node/distributor")
+            .await
+            .expect("eviction snapshot must be readable");
+        let appearances = entries
+            .iter()
+            .filter(|(subject, _, _)| subject == &governance_id.to_string())
+            .count();
+        if total == 256
+            && appearances == 0
+            && order.len() == 256
+            && !order.contains(&governance_id.to_string())
+        {
+            evicted_order = order.clone();
+            evicted_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        evicted_ok,
+        "real subject must be evicted with zero appearances and order without it"
+    );
+    // Evicted below the tip stays fail-closed with markers conserved.
+    let below = tip.saturating_sub(1);
+    let mut ledger_below = Vec::new();
+    for sn in 0..=below {
+        ledger_below.push(
+            owner
+                .test_get_ledger_event(governance_id.clone(), sn)
+                .await
+                .expect("ledger event must be readable"),
+        );
+    }
+    let markers_before = seed_pending_markers(
+        &owner,
+        &learner,
+        &governance_id,
+        1,
+        "/user/node/distributor",
+        "256 evicted",
+    )
+    .await;
+    ledger_below.retain(|event| event.sn > 1);
+    assert!(!ledger_below.is_empty(), "measured suffix must be new");
+    inject_gov_batch(
+        &learner,
+        &owner_key,
+        governance_id.clone(),
+        ledger_below,
+        true,
+        1,
+    )
+    .await;
+    let evicted_decisions = wait_copy_decision(
+        &learner,
+        &governance_id,
+        below,
+        1,
+        false,
+        true,
+        false,
+        "256 evicted",
+    )
+    .await;
+    assert!(
+        evicted_decisions
+            .iter()
+            .any(|(_, worker, _, _, _)| worker == "/user/node/distributor"),
+        "evicted decision must run on the global worker, got {evicted_decisions:?}"
+    );
+    get_subject(&learner, governance_id.clone(), Some(below), true)
+        .await
+        .expect("applied tip must be readable");
+    for _ in 0..30 {
+        let stable_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("stable count must be readable");
+        assert_eq!(
+            stable_count, 0,
+            "evicted subject must stay silent, got {stable_count}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let markers_after = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("pending markers must stay readable");
+    assert_eq!(
+        markers_after, markers_before,
+        "markers must be conserved without fallback"
+    );
+    // Real reinsertion through the worker: total stays 256, the real
+    // subject returns exactly once at the tail with its target.
+    learner
+        .test_note_dead_supervised_round(governance_id.clone(), 1, tip)
+        .await
+        .unwrap();
+    let mut reinserted = None;
+    for _ in 0..100 {
+        let (_, entries, order, total) = learner
+            .test_dead_round_snapshot("/user/node/distributor")
+            .await
+            .expect("reinsert snapshot must be readable");
+        let real_entries: Vec<_> = entries
+            .iter()
+            .filter(|(subject, _, _)| subject == &governance_id.to_string())
+            .collect();
+        if total == 256
+            && order.len() == 256
+            && real_entries.len() == 1
+            && order.last() == Some(&governance_id.to_string())
+            && real_entries[0].1 == 1
+            && real_entries[0].2 == tip
+        {
+            reinserted = Some((entries, order, total));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (entries, order, total) = reinserted.expect(
+        "reinserted subject must appear exactly once at the tail with its target",
+    );
+    let entries_subjects: BTreeSet<_> = entries
+        .iter()
+        .map(|(subject, _, _)| subject.clone())
+        .collect();
+    let order_subjects: BTreeSet<_> = order.iter().cloned().collect();
+    assert_eq!(total, 256);
+    assert_eq!(entries_subjects.len(), 256, "entries must be unique");
+    assert_eq!(order_subjects.len(), 256, "order must be unique");
+    assert_eq!(
+        entries_subjects, order_subjects,
+        "entries and order must contain exactly the same 256 subjects"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|(subject, _, _)| subject == &governance_id.to_string())
+            .count(),
+        1,
+        "the real subject must have exactly one entry"
+    );
+    assert_eq!(
+        order
+            .iter()
+            .filter(|subject| *subject == &governance_id.to_string())
+            .count(),
+        1,
+        "the real subject must appear once in order"
+    );
+    assert_eq!(evicted_order.len(), 256);
+    let oldest_fake = evicted_order[0].clone();
+    let mut expected_order: Vec<_> =
+        evicted_order.into_iter().skip(1).collect();
+    expected_order.push(governance_id.to_string());
+    assert_eq!(
+        order, expected_order,
+        "reinsertion must evict only the oldest fake and append the real subject"
+    );
+    assert!(
+        !order.contains(&oldest_fake),
+        "the displaced fake must leave the bounded window"
+    );
+    // Only the missing suffix travels now: the evicted batch already
+    // landed the prefix, so a full re-inject would be discarded.
+    let mut ledger_suffix = Vec::new();
+    for sn in (below + 1)..=tip {
+        ledger_suffix.push(
+            owner
+                .test_get_ledger_event(governance_id.clone(), sn)
+                .await
+                .expect("ledger event must be readable"),
+        );
+    }
+    assert!(!ledger_suffix.is_empty(), "suffix must not be empty");
+    inject_gov_batch(
+        &learner,
+        &owner_key,
+        governance_id.clone(),
+        ledger_suffix,
+        true,
+        1,
+    )
+    .await;
+    let new_decisions = wait_copy_decision(
+        &learner,
+        &governance_id,
+        tip,
+        1,
+        false,
+        false,
+        true,
+        "256 reinserted",
+    )
+    .await;
+    assert!(
+        new_decisions
+            .iter()
+            .any(|(_, worker, _, _, _)| worker == "/user/node/distributor"),
+        "reinserted decision must run on the global worker, got {new_decisions:?}"
+    );
+    get_subject(&learner, governance_id.clone(), Some(tip), true)
+        .await
+        .expect("reinserted tip must be readable");
+    wait_deferred_count(&learner, governance_id.clone(), 1).await;
+    let markers_cleared = learner
+        .test_governance_pending_acquisitions(governance_id.clone())
+        .await
+        .expect("pending markers must be readable");
+    assert!(
+        markers_cleared.is_empty(),
+        "reinserted acquisition must clear pending markers, got {markers_cleared:?}"
+    );
+    for _ in 0..30 {
+        let stable_count = learner
+            .test_deferred_acquisition_count(governance_id.clone())
+            .await
+            .expect("stable count must be readable");
+        assert_eq!(
+            stable_count, 1,
+            "reinserted subject must acquire once, got {stable_count}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        learner
+            .test_active_attempts_len()
+            .await
+            .expect("active attempts must be readable"),
+        0,
+        "no copy attempts may survive"
+    );
+    assert!(
+        learner
+            .test_list_requesters(governance_id.clone())
+            .await
+            .expect("requesters must be readable")
+            .is_empty(),
+        "no requesters may survive"
     );
     node_running(&learner).await.unwrap();
     for node in nodes.iter_mut() {

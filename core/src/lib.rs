@@ -3207,6 +3207,71 @@ impl Api {
         Ok(count)
     }
 
+    /// Real ledger responses held on this node for one subject:
+    /// (generation, tip, event count), in arrival order.
+    pub async fn test_held_ledger_response_rounds(
+        &self,
+        subject_id: DigestIdentifier,
+    ) -> Result<Vec<(u64, Option<u64>, usize)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .held_ledger_response_rounds(&subject_id))
+    }
+
+    /// Releases only one held ledger request generation through the real
+    /// outbound path. Returns false while that generation is not parked.
+    pub async fn test_release_held_ledger_request(
+        &self,
+        subject_id: DigestIdentifier,
+        generation: u64,
+    ) -> Result<bool, Error> {
+        let faults = self.test_faults()?;
+        let command = faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_held_ledger_request(&subject_id, generation);
+        let Some(command) = command else {
+            return Ok(false);
+        };
+        let control = faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .control_sender_for(&command);
+        control
+            .send(command)
+            .await
+            .map(|_| true)
+            .map_err(|e| Error::Network(e.to_string()))
+    }
+
+    /// Releases only one real held ledger response generation, preserving
+    /// its original wire bytes and every other held message.
+    pub async fn test_release_held_ledger_response(
+        &self,
+        subject_id: DigestIdentifier,
+        generation: u64,
+    ) -> Result<bool, Error> {
+        let faults = self.test_faults()?;
+        let command = faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_held_ledger_response(&subject_id, generation);
+        let Some(command) = command else {
+            return Ok(false);
+        };
+        let control = faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .control_sender_for(&command);
+        control
+            .send(command)
+            .await
+            .map(|_| true)
+            .map_err(|e| Error::Network(e.to_string()))
+    }
+
     async fn test_witnesses_register(
         &self,
         governance_id: &DigestIdentifier,
@@ -3387,6 +3452,201 @@ impl Api {
                 received: "other".to_owned(),
             }),
         }
+    }
+
+    /// Seeds a receipt replay base through the production full-ledger
+    /// constructor. The supplied ledger must end at the desired base SN;
+    /// the subsequent replay still runs against the real actor state.
+    pub async fn test_seed_receipt_ownership_base(
+        &self,
+        governance_id: &DigestIdentifier,
+        subject_id: DigestIdentifier,
+        ledger: Vec<crate::model::event::Ledger>,
+    ) -> Result<(), Error> {
+        use crate::governance::witnesses_register::{
+            WitnessesRegister, WitnessesRegisterMessage,
+            WitnessesRegisterResponse,
+        };
+        let data =
+            WitnessesRegister::transfer_data_from_ledger(&subject_id, &ledger)
+                .map_err(|e| {
+                    actor_communication_error("witnesses_register", e)
+                })?;
+        let actor = self.test_witnesses_register(governance_id).await?;
+        match actor
+            .ask(WitnessesRegisterMessage::SeedTransferData {
+                subject_id,
+                data,
+            })
+            .await?
+        {
+            WitnessesRegisterResponse::Ok => Ok(()),
+            _ => Err(Error::UnexpectedResponse {
+                actor: "witnesses_register".to_owned(),
+                expected: "Ok".to_owned(),
+                received: "other".to_owned(),
+            }),
+        }
+    }
+
+    /// Runs the production receipt-delivery actor message against a real
+    /// stored register and supplied ledger. The replay works on a clone,
+    /// so this exposes its exact projection without persisting the batch.
+    pub async fn test_receipt_delivery_modes(
+        &self,
+        governance_id: &DigestIdentifier,
+        subject_id: DigestIdentifier,
+        node: PublicKey,
+        namespace: String,
+        schema_id: ave_common::SchemaType,
+        ledger: Vec<crate::model::event::Ledger>,
+    ) -> Result<
+        Vec<crate::governance::witnesses_register::TrackerDeliveryMode>,
+        Error,
+    > {
+        use crate::governance::witnesses_register::{
+            WitnessesRegisterMessage, WitnessesRegisterResponse,
+        };
+        let actor = self.test_witnesses_register(governance_id).await?;
+        match actor
+            .ask(WitnessesRegisterMessage::GetTrackerDeliveryModes {
+                subject_id,
+                node,
+                namespace,
+                schema_id,
+                ledger,
+            })
+            .await?
+        {
+            WitnessesRegisterResponse::TrackerDeliveryModes { modes } => {
+                Ok(modes)
+            }
+            _ => Err(Error::UnexpectedResponse {
+                actor: "witnesses_register".to_owned(),
+                expected: "TrackerDeliveryModes".to_owned(),
+                received: "other".to_owned(),
+            }),
+        }
+    }
+
+    /// Test-only ownership stints rebuilt from a supplied ledger through
+    /// the production `transfer_data_from_ledger` constructor. Returns the
+    /// exact vector (owner, incoming sn, exit sn, from sn, outcome, gov lo,
+    /// gov hi), in the same shape as `test_witnesses_ownership`, so a test
+    /// can prove every ownership route computes the same stints instead of
+    /// trusting the stored register alone.
+    pub async fn test_rebuilt_ownership_stints(
+        &self,
+        subject_id: DigestIdentifier,
+        ledger: Vec<crate::model::event::Ledger>,
+    ) -> Result<Vec<(PublicKey, u64, u64, u64, String, u64, u64)>, Error> {
+        use crate::governance::witnesses_register::{
+            OwnershipStintOutcome, WitnessesRegister,
+        };
+        let data =
+            WitnessesRegister::transfer_data_from_ledger(&subject_id, &ledger)
+                .map_err(|e| {
+                    actor_communication_error("witnesses_register", e)
+                })?;
+        Ok(data
+            .ownership_transitions
+            .iter()
+            .map(|stint| {
+                (
+                    stint.owner.clone(),
+                    stint.incoming_transfer_sn,
+                    stint.exit_sn,
+                    stint.from_sn,
+                    match stint.outcome {
+                        OwnershipStintOutcome::Confirmed => {
+                            "Confirmed".to_owned()
+                        }
+                        OwnershipStintOutcome::Rejected => {
+                            "Rejected".to_owned()
+                        }
+                    },
+                    stint.gov_lo,
+                    stint.gov_hi,
+                )
+            })
+            .collect())
+    }
+
+    /// Test-only ownership stints built event by event from genesis
+    /// through the production incremental constructor: `init_transfer_data`
+    /// on the Create, then `apply_transfer_data_event` per event with the
+    /// same evaluation-Ok rule the full rebuild applies. Returns the exact
+    /// vector in the `test_witnesses_ownership` shape.
+    pub async fn test_incremental_ownership_stints(
+        &self,
+        ledger: Vec<crate::model::event::Ledger>,
+    ) -> Result<Vec<(PublicKey, u64, u64, u64, String, u64, u64)>, Error> {
+        use crate::governance::witnesses_register::{
+            OwnershipStintOutcome, WitnessesRegister,
+        };
+        use crate::model::event::Protocols;
+        let first = ledger.first().ok_or_else(|| Error::MissingResource {
+            name: "ledger".to_owned(),
+            reason: "empty ledger has no genesis".to_owned(),
+        })?;
+        let mut data = WitnessesRegister::init_transfer_data(first);
+        for event in ledger.iter() {
+            if event.sn == first.sn {
+                continue;
+            }
+            let allow = matches!(&event.protocols,
+                Protocols::Transfer { evaluation, .. }
+                if evaluation.evaluator_response_ok().is_some());
+            WitnessesRegister::apply_transfer_data_event(
+                &mut data, event, allow,
+            );
+        }
+        Ok(data
+            .ownership_transitions
+            .iter()
+            .map(|stint| {
+                (
+                    stint.owner.clone(),
+                    stint.incoming_transfer_sn,
+                    stint.exit_sn,
+                    stint.from_sn,
+                    match stint.outcome {
+                        OwnershipStintOutcome::Confirmed => {
+                            "Confirmed".to_owned()
+                        }
+                        OwnershipStintOutcome::Rejected => {
+                            "Rejected".to_owned()
+                        }
+                    },
+                    stint.gov_lo,
+                    stint.gov_hi,
+                )
+            })
+            .collect())
+    }
+
+    /// Receipt-side ownership vectors captured directly from the replay's
+    /// local working state: (receiver, stored base existed, base stint count,
+    /// final stints), in recording order. Unlike `test_witnesses_ownership`,
+    /// this never reads
+    /// the register persisted afterwards by tracker messages.
+    pub async fn test_receipt_ownership_replays(
+        &self,
+        subject_id: DigestIdentifier,
+    ) -> Result<
+        Vec<(
+            String,
+            bool,
+            usize,
+            Vec<crate::helpers::network::test_faults::OwnershipStintSnapshot>,
+        )>,
+        Error,
+    > {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .receipt_ownership_replays(&subject_id.to_string()))
     }
 
     /// Reads back the numeric witness limits this node computes for
@@ -4218,19 +4478,6 @@ impl Api {
         Ok(count)
     }
 
-    /// Attempt id captured when the post-acquire barrier first
-    /// fired, if any: lets a test prove which parked attempt it is
-    /// asserting on.
-    pub async fn test_after_acquire_attempt(
-        &self,
-    ) -> Result<Option<u64>, Error> {
-        let faults = self.test_faults()?;
-        Ok(faults
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .after_acquire_attempt())
-    }
-
     /// Parks (`pause == true`) or releases the post-success barrier
     /// on this node: while paused, a per-subject worker whose copy
     /// just recorded success waits before its flow returns, so a
@@ -4335,30 +4582,6 @@ impl Api {
             .verify_before_sn_holds())
     }
 
-    /// Parks or releases the stale pre-ACK barrier: while paused, a
-    /// same-SN push that lost the apply race waits before re-reading
-    /// the local tip for the hash comparison.
-    pub async fn test_pause_stale_pre_ack(
-        &self,
-        pause: bool,
-    ) -> Result<(), Error> {
-        self.test_faults()?
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_stale_pre_ack_paused(pause);
-        Ok(())
-    }
-
-    /// How many times the stale pre-ACK barrier was hit on this node.
-    pub async fn test_stale_pre_ack_hold_count(&self) -> Result<u64, Error> {
-        let faults = self.test_faults()?;
-        let count = faults
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stale_pre_ack_hold_count();
-        Ok(count)
-    }
-
     /// Parks or releases the stale pre-ACK barrier for one received
     /// hash on one worker path: only that hint parks, so the zero-ACK
     /// verdict is attributed to the right message.
@@ -4393,6 +4616,52 @@ impl Api {
             .stale_pre_ack_holds())
     }
 
+    /// Every recorded copy success as (subject, attempt) in order.
+    pub async fn test_copy_successes(
+        &self,
+    ) -> Result<Vec<(String, u64)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .copy_successes())
+    }
+
+    /// Parks or releases the push pre-update barrier for one received
+    /// hash on one worker path: only that hint parks after owning its
+    /// outer lease and before applying, so the zero-ACK verdict is
+    /// attributed to the right message.
+    pub async fn test_pause_push_before_update_for(
+        &self,
+        subject_id: DigestIdentifier,
+        hash: DigestIdentifier,
+        worker: &str,
+        pause: bool,
+    ) -> Result<(), Error> {
+        self.test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_push_before_update_paused_for(
+                subject_id.to_string(),
+                hash.to_string(),
+                worker.to_owned(),
+                pause,
+            );
+        Ok(())
+    }
+
+    /// Every identified pre-update hold as
+    /// (subject, received hash, worker, attempt) in park order.
+    pub async fn test_push_before_update_holds(
+        &self,
+    ) -> Result<Vec<(String, String, String, u64)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_before_update_holds())
+    }
+
     /// Parks or releases the local-hash after-acquire barrier: while
     /// paused, a local event hash read waits after owning its subject
     /// lease, so two concurrent readers overlap holding leases.
@@ -4405,18 +4674,6 @@ impl Api {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_local_hash_after_acquire_paused(pause);
         Ok(())
-    }
-
-    /// How many times the local-hash after-acquire barrier was hit.
-    pub async fn test_local_hash_after_acquire_hold_count(
-        &self,
-    ) -> Result<u64, Error> {
-        let faults = self.test_faults()?;
-        let count = faults
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .local_hash_after_acquire_hold_count();
-        Ok(count)
     }
 
     /// Parks or releases the local-hash after-acquire barrier for one
@@ -4442,10 +4699,10 @@ impl Api {
     }
 
     /// Every identified after-acquire hold as
-    /// (subject, transfer hash, worker, attempt) in park order.
+    /// (subject, transfer hash, worker, attempt, requester), in park order.
     pub async fn test_local_hash_after_acquire_holds(
         &self,
-    ) -> Result<Vec<(String, String, String, u64)>, Error> {
+    ) -> Result<Vec<(String, String, String, u64, String)>, Error> {
         Ok(self
             .test_faults()?
             .lock()
@@ -4481,27 +4738,27 @@ impl Api {
                 name: "subject_manager".to_owned(),
                 reason: "subject manager not found".to_owned(),
             })?;
-        match manager
-            .ask(SubjectManagerMessage::Up {
-                subject_id: subject_id.clone(),
-                requester: requester.clone(),
-                create_ledger: None,
-            })
-            .await
-            .map_err(|_| Error::MissingResource {
-                name: "subject_manager".to_owned(),
-                reason: "direct apply Up failed".to_owned(),
-            })? {
-            SubjectManagerResponse::Up => {}
-            _ => {
-                return Err(Error::UnexpectedResponse {
-                    actor: "subject_manager".to_owned(),
-                    expected: "Up".to_owned(),
-                    received: "other".to_owned(),
-                });
-            }
-        }
         let result = async {
+            match manager
+                .ask(SubjectManagerMessage::Up {
+                    subject_id: subject_id.clone(),
+                    requester: requester.clone(),
+                    create_ledger: None,
+                })
+                .await
+                .map_err(|_| Error::MissingResource {
+                    name: "subject_manager".to_owned(),
+                    reason: "direct apply Up failed".to_owned(),
+                })? {
+                SubjectManagerResponse::Up => {}
+                _ => {
+                    return Err(Error::UnexpectedResponse {
+                        actor: "subject_manager".to_owned(),
+                        expected: "Up".to_owned(),
+                        received: "other".to_owned(),
+                    });
+                }
+            }
             let actor = self
                 .system
                 .get_actor::<Tracker>(&ActorPath::from(format!(
@@ -4837,6 +5094,44 @@ impl Api {
         }
     }
 
+    /// Test-only update-target presence for one governance version
+    /// sync. Read-only: proves a discarded answer never armed a target
+    /// without relying on a retained request as absence evidence.
+    pub async fn test_version_sync_has_update_target(
+        &self,
+        governance_id: DigestIdentifier,
+    ) -> Result<bool, Error> {
+        use crate::governance::version_sync::{
+            GovernanceVersionSync, GovernanceVersionSyncMessage,
+            GovernanceVersionSyncResponse,
+        };
+        let actor = self
+            .system
+            .get_actor::<GovernanceVersionSync>(&ActorPath::from(format!(
+                "/user/node/subject_manager/{}/version_sync",
+                governance_id
+            )))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "version_sync".to_owned(),
+                reason: "Version sync not found".to_owned(),
+            })?;
+        match actor
+            .ask(GovernanceVersionSyncMessage::HasUpdateTarget)
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "version_sync".to_owned(),
+                reason: "Version sync target query failed".to_owned(),
+            })? {
+            GovernanceVersionSyncResponse::HasUpdateTarget(has) => Ok(has),
+            _ => Err(Error::UnexpectedResponse {
+                actor: "version_sync".to_owned(),
+                expected: "HasUpdateTarget".to_owned(),
+                received: "other".to_owned(),
+            }),
+        }
+    }
+
     /// Test-only processed version-sync answers for a subject, peer
     /// and reported generation, as (current round, consumed) pairs in
     /// processing order. Lets a test prove a retained answer was
@@ -5032,6 +5327,21 @@ impl Api {
             .is_ok())
     }
 
+    /// Test-only direct single-witness Request origins recorded on this
+    /// node: (request_id, governance_id, witness, mode) in recording
+    /// order. Lets a test tie the pull to the direct single-witness
+    /// branch of `init_update` instead of only matching its wire shape,
+    /// which version-sync also emits.
+    pub async fn test_direct_request_origins(
+        &self,
+    ) -> Result<Vec<(String, String, String, String)>, Error> {
+        Ok(self
+            .test_faults()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .direct_request_origins())
+    }
+
     /// Test-only: last supervised target stored for one subject, if
     /// any round set one. Lets a test prove the type pin selected the
     /// right objective instead of only reading the request wire.
@@ -5060,6 +5370,45 @@ impl Api {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .has_dead_supervised_round(&subject_id.to_string(), generation))
+    }
+
+    /// Arms one deferred-acquisition marker through the real register
+    /// message. A name outside the governance schemas is cleared by the
+    /// normal acquisition pass without requiring an artifact fetch.
+    pub async fn test_set_governance_acquisition_pending(
+        &self,
+        governance_id: DigestIdentifier,
+        contract_name: String,
+        pending: bool,
+    ) -> Result<(), Error> {
+        use crate::governance::contract_register::{
+            ContractRegister, ContractRegisterMessage, ContractRegisterResponse,
+        };
+        let actor = self
+            .system
+            .get_actor::<ContractRegister>(&ActorPath::from(format!(
+                "/user/node/subject_manager/{governance_id}/contract_register"
+            )))
+            .await
+            .map_err(|_| Error::MissingResource {
+                name: "contract_register".to_owned(),
+                reason: "Contract register not found".to_owned(),
+            })?;
+        match actor
+            .ask(ContractRegisterMessage::SetAcquisitionPending {
+                contract_name,
+                pending,
+            })
+            .await
+            .map_err(|e| actor_communication_error("contract_register", e))?
+        {
+            ContractRegisterResponse::Ok => Ok(()),
+            _ => Err(Error::UnexpectedResponse {
+                actor: "contract_register".to_owned(),
+                expected: "Ok".to_owned(),
+                received: "other".to_owned(),
+            }),
+        }
     }
 
     /// Test-only: pending deferred-acquisition markers of one
@@ -5225,28 +5574,6 @@ impl Api {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .snapshot())
-    }
-
-    /// Stored staged prefix per node, including the pruned dead
-    /// head still in RAM: same shape as the live stats. Lets
-    /// tests pin the real memory budget instead of only the live
-    /// suffix.
-    pub async fn test_deferred_retained_stats(
-        &self,
-    ) -> Result<(usize, u64, u64), Error> {
-        let stats = self
-            .system
-            .get_helper::<crate::distribution::deferred::SharedDeferredStats>(
-                "deferred_stats",
-            )
-            .ok_or_else(|| Error::MissingResource {
-                name: "deferred_stats".to_owned(),
-                reason: "Deferred stats helper not found".to_owned(),
-            })?;
-        Ok(stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .snapshot_retained())
     }
 
     /// Truncation-window builds for one subject: how many times
@@ -5932,45 +6259,6 @@ impl Api {
                 reason: "dead-round record failed".to_owned(),
             })?;
         Ok(())
-    }
-
-    /// Parks or releases the node-level distributor at the copy
-    /// decision boundary; the per-subject path stays free.
-    pub async fn test_pause_copy_decision_global(
-        &self,
-        pause: bool,
-    ) -> Result<(), Error> {
-        self.test_faults()?
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_copy_decision_paused_global(pause);
-        Ok(())
-    }
-
-    /// Parks or releases per-subject distributors at the copy
-    /// decision boundary; the node-level path stays free.
-    pub async fn test_pause_copy_decision_subject(
-        &self,
-        pause: bool,
-    ) -> Result<(), Error> {
-        self.test_faults()?
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_copy_decision_paused_subject(pause);
-        Ok(())
-    }
-
-    /// Holds parked at the copy decision boundary for one worker path.
-    pub async fn test_copy_decision_holds_for(
-        &self,
-        worker: &str,
-    ) -> Result<u64, Error> {
-        let faults = self.test_faults()?;
-        let count = faults
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .copy_decision_hold_count_for(worker);
-        Ok(count)
     }
 
     /// Test-only processed copy decisions with the worker that ran

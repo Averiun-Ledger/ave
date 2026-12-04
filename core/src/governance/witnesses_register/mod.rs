@@ -368,6 +368,13 @@ pub enum WitnessesRegisterMessage {
     GetOwnership {
         subject_id: DigestIdentifier,
     },
+    /// Test-only stored base for receipt replay, built from a real
+    /// ledger prefix by the API helper before this message is sent.
+    #[cfg(feature = "test")]
+    SeedTransferData {
+        subject_id: DigestIdentifier,
+        data: TransferData,
+    },
     GetTrackerDeliveryModes {
         subject_id: DigestIdentifier,
         node: PublicKey,
@@ -1757,6 +1764,11 @@ impl Handler<Self> for WitnessesRegister {
                     old_owners,
                     stints,
                 });
+            }
+            #[cfg(feature = "test")]
+            WitnessesRegisterMessage::SeedTransferData { subject_id, data } => {
+                self.subjects.insert(subject_id, data);
+                return Ok(WitnessesRegisterResponse::Ok);
             }
             WitnessesRegisterMessage::GetTrackerDeliveryModes {
                 subject_id,

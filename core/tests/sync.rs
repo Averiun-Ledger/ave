@@ -1887,10 +1887,39 @@ async fn sync_stale_generation_never_closes_newer_round() {
         0,
         "stale V1 alone never certifies idle"
     );
+    // Real stability: re-read the round, its openness, the pending
+    // set, the update target and the V1 verdict every round. Captured
+    // values alone could hide a closed round or an armed target.
     for _ in 0..30 {
+        let (live_round, live_open, live_pending) = a
+            .test_version_sync_state(governance_id.clone())
+            .await
+            .expect("round state must stay readable");
+        assert_eq!(
+            (live_round, live_open, live_pending),
+            (2, true, 1),
+            "round 2 must stay open with B pending"
+        );
+        assert!(
+            !a.test_version_sync_has_update_target(governance_id.clone())
+                .await
+                .expect("update target must stay readable"),
+            "the discarded V1 must never arm an update target"
+        );
+        let live_answers = a
+            .test_version_answers(governance_id.clone(), b_key.clone(), 1)
+            .await
+            .expect("V1 answers must stay readable");
+        assert!(
+            live_answers.iter().all(|(_, accepted)| !accepted),
+            "every V1 answer must stay discarded, got {live_answers:?}"
+        );
+        assert_eq!(
+            idle_count(&a, &governance_id).await,
+            0,
+            "stale V1 never certifies idle during stability"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!((round, pending), (2, 1));
-        assert_eq!(idle_count(&a, &governance_id).await, 0);
     }
 
     // The genuine round-2 answer follows and completes the round ahead,

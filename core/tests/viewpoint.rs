@@ -12355,17 +12355,19 @@ async fn test_witness_copy_offers_only_head_range() {
     let mut max_ranges = 0usize;
     let mut tips: Vec<u64> = vec![];
     let mut head_wires: Vec<usize> = vec![];
-    // Stepwise only the first three head batches: enough to pin
-    // single-range offers, head SN, wire cap and tip movement. The
-    // rest converges freely below, avoiding updater retry timeouts
-    // under prolonged holds.
+    // Stepwise every head batch until the tip: each observed offer is
+    // pinned with its exact fetch barrier, including the last one, so
+    // the stepwise total is the true global total and the final drain
+    // below must serve nothing more. Every step advances the tip, so
+    // the updater keeps making progress and never exhausts its retry
+    // budget under the holds; the bound only caps a stuck fixture.
     // The previous step's open continuation (target None, emitted
     // once its batch applied) never reaches the server: it stays
     // held. Drain it here so every step starts quiescent, and prove
-    // no late duplicate of the previous offer scope survived: only
+    // no late duplicate of the previous scope survived: only
     // open probes may linger, never a second targeted fetch.
     let mut prev_to: Option<u64> = None;
-    for _ in 0..3 {
+    for _ in 0..10 {
         // No batch can advance while the offer is held, so the local
         // tip names exactly the next SN this offer must cover.
         let next_sn = witness
@@ -12604,9 +12606,29 @@ async fn test_witness_copy_offers_only_head_range() {
             "the tip must keep moving, got {tips:?}"
         );
     }
-    // Global total: after quiescence no more requests may appear and
-    // the server count must match the stepwise total plus the drained
-    // remainder, never a duplicate-driven excess.
+    // The stepwise walk must have reached the tip: every fetch below
+    // was counted with its exact barrier, including the last one, so
+    // no drain-time request can escape the global total.
+    assert!(
+        tips.last() == Some(&tip),
+        "the stepwise walk must converge to the tip, got {tips:?} for tip {tip}"
+    );
+    // Global total including the final drain: record the pre-drain
+    // count, discard any held remainder, prove convergence, then require
+    // the exact stepwise total. The drain must serve nothing more: the
+    // copy already converged stepwise, so any extra fetch would be a
+    // duplicate-driven excess.
+    let served_before_drain = owner
+        .test_serve_processed_count(subject_id.clone())
+        .await
+        .unwrap();
+    // Drain any remainder without holds and prove convergence.
+    owner.test_clear_faults().await.unwrap();
+    witness.test_clear_faults().await.unwrap();
+    let state = get_subject(&witness, subject_id.clone(), Some(tip), true)
+        .await
+        .unwrap();
+    assert_eq!(state.sn, tip, "the copy still converges to the tip");
     let total_served = owner
         .test_serve_processed_count(subject_id.clone())
         .await
@@ -12615,13 +12637,32 @@ async fn test_witness_copy_offers_only_head_range() {
         total_served as usize, seen,
         "the global total must match the stepwise fetches, got {total_served} for {seen} steps"
     );
-    // Drain any remainder without holds and prove convergence.
-    owner.test_clear_faults().await.unwrap();
-    witness.test_clear_faults().await.unwrap();
-    let state = get_subject(&witness, subject_id.clone(), Some(tip), true)
-        .await
-        .unwrap();
-    assert_eq!(state.sn, tip, "the copy still converges to the tip");
+    assert_eq!(
+        total_served, served_before_drain,
+        "the final drain must serve nothing more, got {total_served} after {served_before_drain}"
+    );
+    // Post-convergence stability: no new requests, no increments, no
+    // lingering requesters.
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let stable = owner
+            .test_serve_processed_count(subject_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            stable, total_served,
+            "no fetch may reach the server after convergence, got {stable}"
+        );
+        assert!(
+            witness
+                .test_list_requesters(subject_id.clone())
+                .await
+                .unwrap()
+                .is_empty(),
+            "no requesters may survive after convergence"
+        );
+    }
+    node_running(&witness).await.unwrap();
 
     for node in nodes.iter_mut() {
         node.token.cancel();

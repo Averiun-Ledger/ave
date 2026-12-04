@@ -78,6 +78,10 @@ pub enum GovernanceVersionSyncMessage {
     /// before asserting idle never fires.
     #[cfg(feature = "test")]
     GetState,
+    /// Test-only read of update-target presence: proves a discarded
+    /// answer never armed a target. Read-only, no state change.
+    #[cfg(feature = "test")]
+    HasUpdateTarget,
 }
 
 impl Message for GovernanceVersionSyncMessage {}
@@ -94,6 +98,9 @@ pub enum GovernanceVersionSyncResponse {
         round_open: bool,
         pending_peers: usize,
     },
+    /// Test-only update-target presence.
+    #[cfg(feature = "test")]
+    HasUpdateTarget(bool),
 }
 
 impl Response for GovernanceVersionSyncResponse {}
@@ -812,6 +819,12 @@ impl Handler<Self> for GovernanceVersionSync {
                     round_open: self.round_open,
                     pending_peers: self.pending_peers.len(),
                 });
+            }
+            #[cfg(feature = "test")]
+            GovernanceVersionSyncMessage::HasUpdateTarget => {
+                return Ok(GovernanceVersionSyncResponse::HasUpdateTarget(
+                    self.update_target.is_some(),
+                ));
             }
         }
 

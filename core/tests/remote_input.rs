@@ -27355,14 +27355,14 @@ async fn remote_concurrent_stale_hash_reads_have_independent_leases() {
         "both stale readers must park exactly once, got {holds:?}"
     );
     assert!(
-        holds.iter().all(|(subject, hash, _, _)| {
+        holds.iter().all(|(subject, hash, ..)| {
             subject == &subject_id.to_string() && hash == &hash_b.to_string()
         }),
         "both holds must name the divergent hint on this subject, got {holds:?}"
     );
     let workers: std::collections::BTreeSet<_> = holds
         .iter()
-        .map(|(_, _, worker, _)| worker.clone())
+        .map(|(_, _, worker, ..)| worker.clone())
         .collect();
     assert_eq!(
         workers.len(),
@@ -27389,9 +27389,35 @@ async fn remote_concurrent_stale_hash_reads_have_independent_leases() {
         requesters[0], requesters[1],
         "requesters must be unique per read, got {requesters:?}"
     );
+    let global_requester = holds
+        .iter()
+        .find(|(_, _, worker, ..)| worker == &global_path)
+        .map(|entry| entry.4.clone())
+        .expect("global hold must expose its requester");
+    let subject_requester = holds
+        .iter()
+        .find(|(_, _, worker, ..)| worker == &sub_path)
+        .map(|entry| entry.4.clone())
+        .expect("subject hold must expose its requester");
+    assert_ne!(global_requester, subject_requester);
+    let expected_requesters: std::collections::BTreeSet<_> =
+        [global_requester.clone(), subject_requester.clone()]
+            .into_iter()
+            .collect();
+    let actual_requesters: std::collections::BTreeSet<_> =
+        requesters.iter().cloned().collect();
+    assert_eq!(
+        actual_requesters, expected_requesters,
+        "each worker must own its exact live requester before release"
+    );
     // Staggered release: freeing the global reader must keep the
     // per-subject one parked with a live tracker behind it. A shared
-    // fixed requester would stop the tracker here instead.
+    // fixed requester would stop the tracker here instead. The global
+    // hold entry stays in the log (it proves the global read really
+    // ran), so the exact release is observed on the live requesters:
+    // exactly one `stale_push_check` lease must survive, and it must
+    // be the still-parked per-subject one because the global flow
+    // already completed and released its own.
     rita.test_pause_local_hash_after_acquire_for(
         subject_id.clone(),
         hash_b.clone(),
@@ -27400,46 +27426,37 @@ async fn remote_concurrent_stale_hash_reads_have_independent_leases() {
     )
     .await
     .unwrap();
-    let mut still_parked = false;
+    let mut survivor: Vec<String> = Vec::new();
     for _ in 0..100 {
-        let current = rita
-            .test_local_hash_after_acquire_holds()
+        let current_requesters = rita
+            .test_list_requesters(subject_id.clone())
             .await
-            .expect("holds must be readable");
-        let here: Vec<_> = current
-            .iter()
-            .filter(|(subject, hash, worker, _)| {
-                subject == &subject_id.to_string()
-                    && hash == &hash_b.to_string()
-                    && worker == &sub_path
-            })
+            .expect("requesters must be readable");
+        let stale: Vec<String> = current_requesters
+            .into_iter()
+            .filter(|r| r.starts_with(&lease_prefix))
             .collect();
-        if !here.is_empty() {
-            still_parked = true;
+        if stale.len() == 1 {
+            survivor = stale;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        still_parked,
-        "the per-subject read must survive the global release"
-    );
-    let current_requesters = rita
-        .test_list_requesters(subject_id.clone())
-        .await
-        .expect("requesters must be readable");
-    assert!(
-        current_requesters
-            .iter()
-            .any(|r| r.starts_with(&lease_prefix)),
-        "the per-subject lease must persist, got {current_requesters:?}"
-    );
     assert_eq!(
+        survivor,
+        vec![subject_requester.clone()],
+        "the global requester must be gone and exactly the subject requester must survive"
+    );
+    assert!(
+        !survivor.contains(&global_requester),
+        "the released global requester must not survive"
+    );
+    assert!(
         rita.test_get_tracker_ledger(subject_id.clone(), 3)
             .await
             .expect("tracker must answer while the second read is parked")
-            .len(),
-        4,
+            .len()
+            == 4,
         "the applied prefix plus winner must be intact"
     );
     rita.test_pause_local_hash_after_acquire_for(
@@ -27946,6 +27963,599 @@ async fn remote_divergent_variant_reaches_pre_ack_recheck() {
         .ledger_hash(HashAlgorithm::Blake3)
         .expect("hash");
     assert_eq!(stored_hash, hash_a);
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    rita_node.token.cancel();
+    join_all(
+        nodes
+            .iter_mut()
+            .flat_map(|node| node.handler.iter_mut())
+            .chain(rita_node.handler.iter_mut()),
+    )
+    .await;
+    drop(nodes);
+    drop(dirs);
+    drop(rita_node);
+    drop(rita_dirs);
+}
+
+/// Divergent push through the real post-update recheck: B parks after
+/// authorization and its outer lease but before `update_ledger`, the
+/// genuine winner applies through the free global worker, and only
+/// then B is released: `update_ledger` omits it as stale, it parks at
+/// the identified `stale_pre_ack` hold, and `processor::local_event_hash`
+/// re-reads the local tip with a `stale_push_check` lease. The hash
+/// mismatch earns zero ACKs, zero proofs and zero copy-successes while
+/// the ledger keeps exclusively the genuine variant.
+#[test(tokio::test)]
+async fn remote_divergent_push_reaches_post_update_recheck() {
+    async fn poll_sn(
+        api: &ave_core::Api,
+        subject_id: &DigestIdentifier,
+        want: u64,
+    ) {
+        let mut last = String::new();
+        for _ in 0..600 {
+            match api.get_subject_state(subject_id.clone()).await {
+                Ok(state) if state.sn == want => return,
+                Ok(state) => last = format!("sn {}", state.sn),
+                Err(e) => last = format!("error {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("timeout waiting for sn {want}, last={last}");
+    }
+    async fn held_acks(api: &ave_core::Api) -> Vec<DigestIdentifier> {
+        api.test_held_outbound()
+            .await
+            .expect("held outbound must be readable")
+            .into_iter()
+            .filter_map(|message| match message.message {
+                ActorMessage::DistributionLastEventRes { event_hash } => {
+                    Some(event_hash)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    async fn inject_push_to(
+        api: &ave_core::Api,
+        from: &PublicKey,
+        ledger: Ledger,
+        receiver_actor: String,
+    ) {
+        let receiver = PublicKey::from_str(api.public_key()).expect("node key");
+        api.test_inject_inbound(
+            NetworkMessage::new(
+                ComunicateInfo {
+                    request_id: String::new(),
+                    version: 0,
+                    receiver,
+                    receiver_actor,
+                },
+                ActorMessage::DistributionLastEventReq {
+                    ledger: Box::new(ledger),
+                },
+            ),
+            from,
+        )
+        .await
+        .unwrap();
+    }
+    let (mut nodes, dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0], vec![0]],
+            always_accept: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let alice = nodes[1].api.clone();
+    let alice_keys = nodes[1].keys.clone();
+    let boot_addr = nodes[0].listen_address.clone();
+    let boot_peer = nodes[0].api.peer_id().to_string();
+    let rita_signer = Ed25519Signer::generate().unwrap();
+    let rita_key = PublicKey::new(
+        ave_common::identity::keys::DSAlgorithm::Ed25519,
+        rita_signer.public_key_bytes(),
+    )
+    .unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&alice]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": { "add": [
+                {"name": "Alice", "key": alice.public_key()},
+                {"name": "Rita", "key": rita_key.to_string()},
+            ]},
+            "schemas": { "add": [{
+                "id": "Example",
+                "contract": EXAMPLE_CONTRACT,
+                "initial_value": {"one": 0, "two": 0, "three": 0}
+            }]},
+            "roles": {
+                "governance": {"add": {"witness": ["Alice"]}},
+                "schema": [{
+                    "schema_id": "Example",
+                    "add": {
+                        "evaluator": [{"name": "Owner", "namespace": []}],
+                        "validator": [{"name": "Owner", "namespace": []}],
+                        "witness": [{"name": "Owner", "namespace": []}, {"name": "Rita", "namespace": []}],
+                        "creator": [{"name": "Alice", "namespace": [], "quantity": "infinity"}],
+                        "issuer": [{"name": "Alice", "namespace": []}]
+                    }
+                }]
+            }
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    alice.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&alice, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let rita_port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let (mut rita_node, rita_dirs) = create_node(CreateNodeConfig {
+        node_type: NodeType::Addressable,
+        listen_address: format!("/memory/{rita_port}"),
+        peers: vec![RoutingNode {
+            peer_id: boot_peer.clone(),
+            address: vec![boot_addr.clone()],
+        }],
+        always_accept: true,
+        keys: Some(ave_common::identity::keys::KeyPair::Ed25519(rita_signer)),
+        ..Default::default()
+    })
+    .await;
+    let rita = rita_node.api.clone();
+    node_running(&rita).await.unwrap();
+    rita.authorize_governance(
+        governance_id.clone(),
+        ave_core::auth::AuthWitness::One(
+            PublicKey::from_str(owner.public_key()).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    rita.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&rita, governance_id.clone(), None, true)
+        .await
+        .unwrap();
+    let alice_key = PublicKey::from_str(alice.public_key()).unwrap();
+    for message in [
+        FaultMessage::DistributionLedgerRes,
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        alice
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Outbound,
+                message,
+                peer: Some(
+                    PublicKey::from_str(rita.public_key()).expect("node key"),
+                ),
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
+    for message in [
+        FaultMessage::DistributionLastEventRes,
+        FaultMessage::DistributionLedgerReq,
+    ] {
+        rita.test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message,
+            peer: Some(alice_key.clone()),
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
+    }
+    let (subject_id, _) =
+        create_subject(&alice, governance_id.clone(), "Example", "", true)
+            .await
+            .unwrap();
+    for data in [1u64, 2] {
+        emit_fact(
+            &alice,
+            subject_id.clone(),
+            json!({"ModOne": {"data": data}}),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    emit_transfer(&alice, subject_id.clone(), rita_key.clone(), true)
+        .await
+        .unwrap();
+    let history = alice
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .unwrap();
+    let hfind = |sn: u64| {
+        history
+            .iter()
+            .find(|event| event.sn == sn)
+            .expect("history")
+            .clone()
+    };
+    let transfer_a = hfind(3);
+    let fact2 = hfind(2);
+    let hash_a = transfer_a.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    // B carries the same transfer with a failed evaluation: it grants
+    // nothing on its own, so the simulation judges it on independent
+    // rights instead of aux evidence. That lets B pass authorization
+    // and reach `update_ledger`, where the winner's SN3 omits it as
+    // stale. A forged-ok variant could never get past the aux check.
+    let mut transfer_b = transfer_a.clone();
+    match &mut transfer_b.protocols {
+        Protocols::Transfer { evaluation, .. } => {
+            let result_hash = match &evaluation.response {
+                EvaluationResponse::Ok { result_hash, .. }
+                | EvaluationResponse::Error { result_hash, .. } => {
+                    result_hash.clone()
+                }
+            };
+            evaluation.response = EvaluationResponse::Error {
+                result:
+                    ave_core::evaluation::response::EvaluatorError::InvalidEventSignature,
+                result_hash,
+            };
+        }
+        _ => panic!("expected a transfer event"),
+    };
+    let protocols_hash = transfer_b
+        .protocols
+        .hash_for_ledger(&HashAlgorithm::Blake3)
+        .unwrap();
+    transfer_b.ledger_seal_signature = Signature::new(
+        &LedgerSeal {
+            gov_version: transfer_b.gov_version,
+            sn: transfer_b.sn,
+            prev_ledger_event_hash: transfer_b.prev_ledger_event_hash.clone(),
+            protocols_hash,
+        },
+        &alice_keys,
+    )
+    .unwrap();
+    let hash_b = transfer_b.ledger_hash(HashAlgorithm::Blake3).expect("hash");
+    assert_ne!(hash_b, hash_a);
+    inject_ledger_batch(
+        &rita,
+        &alice_key,
+        vec![hfind(0), hfind(1), fact2.clone()],
+        None,
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 2).await;
+    // Park the divergent hint after authorization and its outer lease
+    // but before `update_ledger`, on its own worker only: the genuine
+    // winner must reach the ledger through the free global worker
+    // while B waits with its lease owned.
+    let sub_path = format!("/user/node/distributor_{subject_id}");
+    rita.test_ensure_distributor(subject_id.clone())
+        .await
+        .unwrap();
+    rita.test_pause_push_before_update_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
+    inject_push_to(&rita, &alice_key, transfer_b.clone(), sub_path.clone())
+        .await;
+    // B proves it passed next-SN, authorization and the outer lease:
+    // exactly its own hold is recorded, SN stays 2, no ACKs, no
+    // post-update entry, and one outer lease is owned.
+    let mut pre_holds = Vec::new();
+    for _ in 0..100 {
+        pre_holds = rita
+            .test_push_before_update_holds()
+            .await
+            .expect("pre-update holds must be readable");
+        if pre_holds.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        pre_holds.len(),
+        1,
+        "exactly the divergent hint must park pre-update, got {pre_holds:?}"
+    );
+    assert!(
+        pre_holds.iter().all(|(subject, hash, worker, _)| {
+            subject == &subject_id.to_string()
+                && hash == &hash_b.to_string()
+                && worker == &sub_path
+        }),
+        "the pre-update hold must name B on its own worker, got {pre_holds:?}"
+    );
+    assert_eq!(
+        get_subject(&rita, subject_id.clone(), None, true)
+            .await
+            .expect("subject must stay readable")
+            .sn,
+        2,
+        "nothing may apply while B is parked pre-update"
+    );
+    assert!(
+        !held_acks(&rita).await.contains(&hash_b),
+        "parked B sends no ACK"
+    );
+    let pre_requesters = rita
+        .test_list_requesters(subject_id.clone())
+        .await
+        .expect("requesters must be readable");
+    assert_eq!(
+        pre_requesters.len(),
+        1,
+        "parked B must own exactly its outer lease, got {pre_requesters:?}"
+    );
+    assert!(
+        pre_requesters[0]
+            .starts_with(&format!("last_event_distribution:{subject_id}:")),
+        "parked B must hold the push outer lease, got {pre_requesters:?}"
+    );
+    assert!(
+        rita.test_stale_pre_ack_holds()
+            .await
+            .expect("post-update holds must be readable")
+            .iter()
+            .all(|(subject, hash, _, _)| !(subject == &subject_id.to_string()
+                && hash == &hash_b.to_string())),
+        "B must not reach post-update before the winner lands"
+    );
+    // Apply the genuine winner through the free global worker and wait
+    // for its completion and its ACK.
+    inject_push_to(
+        &rita,
+        &alice_key,
+        transfer_a.clone(),
+        "/user/node/distributor".to_owned(),
+    )
+    .await;
+    poll_sn(&rita, &subject_id, 3).await;
+    let acks = held_acks(&rita).await;
+    assert_eq!(
+        acks.iter().filter(|h| *h == &hash_a).count(),
+        1,
+        "the winner ACKs exactly once, got {acks:?}"
+    );
+    assert!(
+        !acks.contains(&hash_b),
+        "the divergent variant is never ACKed, got {acks:?}"
+    );
+    assert!(
+        rita.test_push_before_update_holds()
+            .await
+            .expect("pre-update holds must be readable")
+            .iter()
+            .all(|(_, hash, _, _)| hash != &hash_a.to_string()),
+        "the winner must never park at B's barrier"
+    );
+    let successes_after_winner = rita
+        .test_copy_successes()
+        .await
+        .expect("copy successes must be readable");
+    assert!(
+        !successes_after_winner.is_empty(),
+        "the winner must record a copy success, got {successes_after_winner:?}"
+    );
+    // Release B into the stale branch: `update_ledger` omits it and it
+    // parks at the identified post-update hold.
+    rita.test_pause_stale_pre_ack_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
+    rita.test_pause_push_before_update_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut post_holds = Vec::new();
+    for _ in 0..100 {
+        post_holds = rita
+            .test_stale_pre_ack_holds()
+            .await
+            .expect("post-update holds must be readable");
+        if post_holds.iter().any(|(subject, hash, worker, _)| {
+            subject == &subject_id.to_string()
+                && hash == &hash_b.to_string()
+                && worker == &sub_path
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        post_holds.iter().any(|(subject, hash, worker, _)| {
+            subject == &subject_id.to_string()
+                && hash == &hash_b.to_string()
+                && worker == &sub_path
+        }),
+        "B must reach post-update on its own worker, got {post_holds:?}"
+    );
+    let b_attempt = post_holds
+        .iter()
+        .find(|(subject, hash, worker, _)| {
+            subject == &subject_id.to_string()
+                && hash == &hash_b.to_string()
+                && worker == &sub_path
+        })
+        .expect("B post-update hold")
+        .3;
+    // B's re-read runs under an identified `stale_push_check` lease;
+    // the sighting proves `processor::local_event_hash` really ran
+    // instead of an early transfer-verifier exit. Park the re-read
+    // itself so the lease is necessarily observed while held.
+    rita.test_pause_local_hash_after_acquire_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        true,
+    )
+    .await
+    .unwrap();
+    rita.test_pause_stale_pre_ack_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut saw_recheck = false;
+    for _ in 0..100 {
+        let current = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        if current
+            .iter()
+            .any(|r| r.starts_with(&format!("stale_push_check:{subject_id}:")))
+        {
+            saw_recheck = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        saw_recheck,
+        "B's post-update re-read must own a stale_push_check lease"
+    );
+    let recheck_holds = rita
+        .test_local_hash_after_acquire_holds()
+        .await
+        .expect("recheck holds must be readable");
+    assert!(
+        recheck_holds.iter().any(|(subject, hash, worker, ..)| {
+            subject == &subject_id.to_string()
+                && hash == &hash_b.to_string()
+                && worker == &sub_path
+        }),
+        "B's re-read must park identified, got {recheck_holds:?}"
+    );
+    rita.test_pause_local_hash_after_acquire_for(
+        subject_id.clone(),
+        hash_b.clone(),
+        &sub_path,
+        false,
+    )
+    .await
+    .unwrap();
+    for _ in 0..100 {
+        let current = rita
+            .test_list_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable");
+        if current.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let drained = rita
+        .test_list_requesters(subject_id.clone())
+        .await
+        .expect("requesters must be readable");
+    assert!(
+        drained.is_empty(),
+        "no lease may survive the divergent recheck, got {drained:?}"
+    );
+    assert!(
+        !held_acks(&rita).await.contains(&hash_b),
+        "divergent never ACKed"
+    );
+    let stored_now = rita
+        .test_get_tracker_ledger(subject_id.clone(), 3)
+        .await
+        .expect("ledger must stay readable")
+        .iter()
+        .find(|event| event.sn == 3)
+        .expect("SN3")
+        .ledger_hash(HashAlgorithm::Blake3)
+        .expect("hash");
+    assert_eq!(stored_now, hash_a, "the ledger must stay genuine");
+    assert!(
+        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
+            .await
+            .expect("proof read must not fail")
+            .is_none(),
+        "the divergent variant must record no proof"
+    );
+    let successes_after_divergent = rita
+        .test_copy_successes()
+        .await
+        .expect("copy successes must stay readable");
+    assert_eq!(
+        successes_after_divergent, successes_after_winner,
+        "the divergent attempt must record no copy success"
+    );
+    assert!(
+        !successes_after_divergent
+            .iter()
+            .any(|(subject, attempt)| subject == &subject_id.to_string()
+                && *attempt == b_attempt),
+        "B's own attempt must never succeed, got {successes_after_divergent:?}"
+    );
+    assert!(
+        !rita
+            .test_has_live_requesters(subject_id.clone())
+            .await
+            .expect("requesters must be readable"),
+        "no requester survives the divergent post-update"
+    );
+    assert_eq!(
+        rita.test_active_attempts_len()
+            .await
+            .expect("attempts must be readable"),
+        0,
+        "no attempt survives the divergent post-update"
+    );
+    for _ in 0..10 {
+        assert!(
+            !held_acks(&rita).await.contains(&hash_b),
+            "divergent never ACKed while stable"
+        );
+        assert_eq!(
+            rita.test_get_tracker_ledger(subject_id.clone(), 3)
+                .await
+                .expect("ledger must stay readable")
+                .iter()
+                .find(|event| event.sn == 3)
+                .expect("SN3")
+                .ledger_hash(HashAlgorithm::Blake3)
+                .expect("hash"),
+            hash_a,
+            "the ledger must stay genuine while stable"
+        );
+        assert!(
+            rita.test_list_requesters(subject_id.clone())
+                .await
+                .expect("requesters must be readable")
+                .is_empty(),
+            "no lease may reappear while stable"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    node_running(&rita).await.unwrap();
     for node in nodes.iter_mut() {
         node.token.cancel();
     }

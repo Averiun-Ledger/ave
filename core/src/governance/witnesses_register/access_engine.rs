@@ -1140,6 +1140,56 @@ impl WitnessesRegister {
         }
     }
 
+    /// Captures the local ownership vector built by the receipt replay.
+    /// The later tracker messages persist their own register state, so
+    /// reading that state cannot replace this snapshot.
+    #[cfg(feature = "test")]
+    fn note_receipt_ownership_replay(
+        ctx: &ActorContext<Self>,
+        subject_id: &DigestIdentifier,
+        node: &PublicKey,
+        stored_exists: bool,
+        base_stints: usize,
+        stints: &[super::OwnershipStint],
+    ) {
+        let stints = stints
+            .iter()
+            .map(|stint| {
+                (
+                    stint.owner.clone(),
+                    stint.incoming_transfer_sn,
+                    stint.exit_sn,
+                    stint.from_sn,
+                    match stint.outcome {
+                        OwnershipStintOutcome::Confirmed => {
+                            "Confirmed".to_owned()
+                        }
+                        OwnershipStintOutcome::Rejected => {
+                            "Rejected".to_owned()
+                        }
+                    },
+                    stint.gov_lo,
+                    stint.gov_hi,
+                )
+            })
+            .collect();
+        if let Some(faults) = ctx
+            .system()
+            .get_helper::<crate::helpers::network::test_faults::SharedFaultRegistry>(
+                "test_faults",
+            )
+            && let Ok(mut faults) = faults.lock()
+        {
+            faults.note_receipt_ownership_replay(
+                subject_id.to_string(),
+                node.to_string(),
+                stored_exists,
+                base_stints,
+                stints,
+            );
+        }
+    }
+
     /// Receipt-side visibility, one mode per received event. The base
     /// is the stored transfer data when the subject is known, else a
     /// reconstruction from the received chain itself. Ownership in the
@@ -1179,6 +1229,8 @@ impl WitnessesRegister {
         // First pass: final ownership. A reconstruction from this
         // same batch is already final and must not be extended
         // twice; a stored base moves forward with the batch.
+        #[cfg(feature = "test")]
+        let base_stints = working.ownership_transitions.len();
         if stored_exists {
             for event in ledger {
                 working.sn = event.sn;
@@ -1273,6 +1325,15 @@ impl WitnessesRegister {
                 }
             }
         }
+        #[cfg(feature = "test")]
+        Self::note_receipt_ownership_replay(
+            _ctx,
+            subject_id,
+            node,
+            stored_exists,
+            base_stints,
+            &working.ownership_transitions,
+        );
         // Second pass: spans in order, modes against the final
         // ownership above.
         let mut modes = Vec::with_capacity(ledger.len());

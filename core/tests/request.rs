@@ -961,6 +961,38 @@ async fn governance_reboot_single_witness_runs_deferred_acquisition() {
         create_subject(&learner, governance_id.clone(), "Example", "", false)
             .await
             .unwrap();
+    // The direct pull must be recorded with the real request id before
+    // it is released: the wire shape alone does not identify the
+    // single-witness branch, version-sync emits the same shape.
+    let manager_name_str = manager_name.to_string();
+    let governance_id_str = governance_id.to_string();
+    let owner_key_str = owner.public_key().to_owned();
+    let direct_mode = "DirectRequest".to_owned();
+    let mut origins = Vec::new();
+    for _ in 0..100 {
+        origins = learner
+            .test_direct_request_origins()
+            .await
+            .expect("direct origins must be readable");
+        if origins.iter().any(|(request_id, gov, witness, mode)| {
+            request_id == &manager_name_str
+                && gov == &governance_id_str
+                && witness == &owner_key_str
+                && mode == &direct_mode
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        origins.iter().any(|(request_id, gov, witness, mode)| {
+            request_id == &manager_name_str
+                && gov == &governance_id_str
+                && witness == &owner_key_str
+                && mode == &direct_mode
+        }),
+        "the direct pull must be recorded with the real request id, got {origins:?}"
+    );
     for _ in 0..100 {
         if held_ledger_reqs(&learner, &governance_id).await.len() == 1 {
             break;
@@ -1023,6 +1055,126 @@ async fn governance_reboot_single_witness_runs_deferred_acquisition() {
     )
     .await;
     node_running(&learner).await.unwrap();
+
+    for node in nodes.iter_mut() {
+        node.token.cancel();
+    }
+    join_all(nodes.iter_mut().flat_map(|node| node.handler.iter_mut())).await;
+}
+
+/// A version-sync round never records a direct single-witness origin:
+/// the record is written only by the single-witness branch of
+/// `init_update`. Service nodes sync to the tip (running genuine
+/// version-sync rounds), then one more round is driven on demand and
+/// its idle certification is awaited before asserting the origin log
+/// is unchanged.
+#[test(tokio::test)]
+async fn governance_reboot_version_sync_writes_no_direct_origin() {
+    use std::str::FromStr;
+
+    let (mut nodes, _dirs) =
+        create_nodes_and_connections(CreateNodesAndConnectionsConfig {
+            bootstrap: vec![vec![]],
+            addressable: vec![vec![0]],
+            always_accept: true,
+            is_service: true,
+            ..Default::default()
+        })
+        .await;
+    let owner = nodes[0].api.clone();
+    let learner = nodes[1].api.clone();
+    let owner_key = PublicKey::from_str(owner.public_key()).unwrap();
+    let governance_id =
+        create_and_authorize_governance(&owner, vec![&learner]).await;
+    emit_fact(
+        &owner,
+        governance_id.clone(),
+        json!({
+            "members": {"add": [
+                {"name": "Learner", "key": learner.public_key()},
+            ]},
+            "roles": {
+                "governance": {"add": {"witness": ["Learner"]}},
+            },
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let tip = get_subject(&owner, governance_id.clone(), None, true)
+        .await
+        .unwrap()
+        .sn;
+    learner.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(&learner, governance_id.clone(), Some(tip), true)
+        .await
+        .unwrap();
+
+    // No RequestManager runs in this flow (`update_subject` drives the
+    // Auth updater directly), so no single-witness branch can record:
+    // the log must stay empty even after a genuine sync.
+    let before = learner
+        .test_direct_request_origins()
+        .await
+        .expect("direct origins must be readable");
+    assert!(
+        before.is_empty(),
+        "no RequestManager runs here, so nothing may be recorded, got {before:?}"
+    );
+
+    // Drive one more version-sync round and wait until a LATER round
+    // processes a genuine response: answers are recorded for every
+    // processed PeerVersion with its generation and current round, so
+    // an entry naming a round past the tip round proves a response
+    // was delivered and handled without any newer version to pull.
+    let (tip_round, _, _) = learner
+        .test_version_sync_state(governance_id.clone())
+        .await
+        .expect("version sync state must be readable");
+    learner
+        .test_version_sync_tick(governance_id.clone())
+        .await
+        .expect("version sync tick must be deliverable");
+    let mut later_answer = false;
+    for _ in 0..300 {
+        let mut seen = false;
+        for generation in tip_round + 1..=tip_round + 6 {
+            let entries = learner
+                .test_version_answers(
+                    governance_id.clone(),
+                    owner_key.clone(),
+                    generation,
+                )
+                .await
+                .expect("version answers must be readable");
+            if entries
+                .iter()
+                .any(|(current_round, _)| *current_round > tip_round)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
+            later_answer = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        later_answer,
+        "a later version-sync round must process a genuine response"
+    );
+    let after = learner
+        .test_direct_request_origins()
+        .await
+        .expect("direct origins must be readable");
+    assert_eq!(
+        after, before,
+        "the version-sync round must not write any direct origin"
+    );
+    node_running(&learner).await.unwrap();
+    node_running(&owner).await.unwrap();
 
     for node in nodes.iter_mut() {
         node.token.cancel();

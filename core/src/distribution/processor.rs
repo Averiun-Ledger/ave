@@ -919,6 +919,16 @@ impl DistriWorker {
         subject_id: &DigestIdentifier,
         attempt: u64,
     ) {
+        #[cfg(feature = "test")]
+        if let Some(registry) = ctx
+            .system()
+            .get_helper::<crate::helpers::network::test_faults::SharedFaultRegistry>(
+                "test_faults",
+            )
+            && let Ok(mut faults) = registry.lock()
+        {
+            faults.note_copy_success(subject_id.to_string(), attempt);
+        }
         if let Ok(manager) = ctx
             .system()
             .get_actor::<SubjectManager>(&ActorPath::from(
@@ -2131,14 +2141,13 @@ impl DistriWorker {
     #[cfg(feature = "test")]
     fn copy_decision_paused(ctx: &ActorContext<Self>) -> bool {
         use crate::helpers::network::test_faults::SharedFaultRegistry;
-        let worker = Self::worker_path(ctx);
         ctx.system()
             .get_helper::<SharedFaultRegistry>("test_faults")
             .and_then(|registry| {
-                registry.lock().ok().map(|faults| {
-                    faults.copy_decision_paused()
-                        || faults.copy_decision_paused_for(&worker)
-                })
+                registry
+                    .lock()
+                    .ok()
+                    .map(|faults| faults.copy_decision_paused())
             })
             .unwrap_or(false)
     }
@@ -2146,13 +2155,12 @@ impl DistriWorker {
     #[cfg(feature = "test")]
     fn note_copy_decision_hold(ctx: &ActorContext<Self>) {
         use crate::helpers::network::test_faults::SharedFaultRegistry;
-        let worker = Self::worker_path(ctx);
         if let Some(registry) = ctx
             .system()
             .get_helper::<SharedFaultRegistry>("test_faults")
             && let Ok(mut faults) = registry.lock()
         {
-            faults.note_copy_decision_hold_for(worker);
+            faults.note_copy_decision_hold();
         }
     }
 
@@ -2315,6 +2323,56 @@ impl DistriWorker {
         }
     }
 
+    /// Test-only pre-update barrier for one received hash on one
+    /// worker: lets a test park exactly the divergent hint after it
+    /// acquired its outer lease but before it applies, while the
+    /// genuine winner completes elsewhere. Production never arms it.
+    #[cfg(feature = "test")]
+    fn push_before_update_paused_for(
+        ctx: &ActorContext<Self>,
+        subject_id: &DigestIdentifier,
+        hash: &str,
+        worker: &str,
+    ) -> bool {
+        use crate::helpers::network::test_faults::SharedFaultRegistry;
+        ctx.system()
+            .get_helper::<SharedFaultRegistry>("test_faults")
+            .and_then(|registry| {
+                registry.lock().ok().map(|faults| {
+                    faults.push_before_update_paused_for(
+                        &subject_id.to_string(),
+                        hash,
+                        worker,
+                    )
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Test-only identified pre-update barrier hit.
+    #[cfg(feature = "test")]
+    fn note_push_before_update_hold_for(
+        ctx: &ActorContext<Self>,
+        subject_id: &DigestIdentifier,
+        hash: &str,
+        worker: &str,
+        attempt: u64,
+    ) {
+        use crate::helpers::network::test_faults::SharedFaultRegistry;
+        if let Some(registry) = ctx
+            .system()
+            .get_helper::<SharedFaultRegistry>("test_faults")
+            && let Ok(mut faults) = registry.lock()
+        {
+            faults.note_push_before_update_hold_for(
+                subject_id.to_string(),
+                hash.to_owned(),
+                worker.to_owned(),
+                attempt,
+            );
+        }
+    }
+
     /// Hash of the locally stored event at `sn`, if readable. Used
     /// by the stale-push branch: only a byte-identical duplicate
     /// earns an ACK, never a same-SN divergence. The test-only
@@ -2342,6 +2400,8 @@ impl DistriWorker {
                     "stale_push_check:{subject_id}:{}",
                     NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
+                #[cfg(feature = "test")]
+                let requester_for_log = requester.clone();
                 with_subject_up(
                     ctx,
                     subject_id,
@@ -2383,6 +2443,7 @@ impl DistriWorker {
                                             paused_hash.clone(),
                                             worker.clone(),
                                             _attempt,
+                                            requester_for_log.clone(),
                                         );
                                     }
                                     noted = true;
@@ -2684,6 +2745,39 @@ impl DistriWorker {
             } else {
                 None
             };
+
+            #[cfg(feature = "test")]
+            {
+                // Test-only barrier after the outer lease is owned but
+                // before the push applies: lets a test prove the
+                // authorization and the lease acquisition both happened
+                // while a concurrent winner lands. Only the armed
+                // (subject, hash, worker) parks here, so the winner's
+                // own flow can never satisfy the hint's barrier.
+                // Production never arms it.
+                let worker = Self::worker_path(ctx);
+                let hash = received_hash.to_string();
+                let mut noted = false;
+                while Self::push_before_update_paused_for(
+                    ctx,
+                    &subject_id,
+                    &hash,
+                    &worker,
+                ) {
+                    if !noted {
+                        Self::note_push_before_update_hold_for(
+                            ctx,
+                            &subject_id,
+                            &hash,
+                            &worker,
+                            attempt,
+                        );
+                        noted = true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100))
+                        .await;
+                }
+            }
 
             let update_result = update_ledger(
                 ctx,

@@ -10,7 +10,7 @@
 use super::{ActorMessage, NetworkMessage, delivery_of};
 use crate::compilation::artifact::{ArtifactData, ArtifactFetchResult};
 use crate::governance::witnesses_register::TrackerDeliveryRange;
-use ave_common::identity::PublicKey;
+use ave_common::identity::{DigestIdentifier, PublicKey};
 use ave_network::CommandHelper as Command;
 use bytes::Bytes;
 use std::sync::{Arc, Mutex};
@@ -215,6 +215,9 @@ pub struct WindowSnapshot {
         Option<(u64, Option<u64>, Option<u64>, Vec<TrackerDeliveryRange>)>,
 }
 
+/// Public test representation of one ownership stint.
+pub type OwnershipStintSnapshot = (PublicKey, u64, u64, u64, String, u64, u64);
+
 /// The per-node fault registry: rules plus the held messages, with the
 /// node's own command channels to re-inject releases and test-crafted
 /// inbound messages. Both senders start as the same channel; the
@@ -235,7 +238,6 @@ pub struct TestFaultRegistry {
     before_apply_worker: Option<String>,
     after_acquire_holds: u64,
     after_acquire_paused: bool,
-    after_acquire_attempt: Option<u64>,
     post_success_holds: u64,
     post_success_paused: bool,
     post_success_attempt: Option<u64>,
@@ -246,15 +248,13 @@ pub struct TestFaultRegistry {
     verify_before_sn_log: Vec<(String, String, String, u64)>,
     verify_before_sn_seq: u64,
     verify_before_sn_armed: std::collections::HashSet<(String, String, String)>,
-    stale_pre_ack_holds: u64,
-    stale_pre_ack_paused: bool,
     stale_pre_ack_log: Vec<(String, String, String, u64)>,
-    stale_pre_ack_seq: u64,
     stale_pre_ack_armed: std::collections::HashSet<(String, String, String)>,
-    local_hash_after_acquire_holds: u64,
+    push_before_update_log: Vec<(String, String, String, u64)>,
+    push_before_update_armed:
+        std::collections::HashSet<(String, String, String)>,
     local_hash_after_acquire_paused: bool,
-    local_hash_after_acquire_log: Vec<(String, String, String, u64)>,
-    local_hash_after_acquire_seq: u64,
+    local_hash_after_acquire_log: Vec<(String, String, String, u64, String)>,
     local_hash_after_acquire_armed:
         std::collections::HashSet<(String, String, String)>,
     single_push_attempts: std::collections::HashMap<String, u64>,
@@ -269,10 +269,12 @@ pub struct TestFaultRegistry {
     fail_next_get_ledger_resolve: bool,
     update_retry_exhausted_holds: u64,
     update_retry_exhausted_paused: bool,
-    tracker_sync_version_holds: u64,
     tracker_sync_version_hold_nonces: Vec<u64>,
     tracker_sync_version_paused: bool,
     dead_supervised_rounds: Vec<(String, u64, u64)>,
+    direct_request_origins: Vec<(String, String, String, String)>,
+    receipt_ownership_replays:
+        Vec<(String, String, bool, usize, Vec<OwnershipStintSnapshot>)>,
     fail_next_sink: bool,
     fail_next_node_register: bool,
     update_pending_targets: std::collections::HashMap<String, Option<u64>>,
@@ -282,11 +284,9 @@ pub struct TestFaultRegistry {
     stale_read_faults: Vec<(String, String)>,
     copy_decisions: Vec<(String, u64, u64, bool, bool, bool)>,
     copy_decisions_detailed: Vec<(String, u64, u64, String, bool, bool, bool)>,
+    copy_successes: Vec<(String, u64)>,
     copy_decision_holds: u64,
-    copy_decision_holds_by_worker: std::collections::HashMap<String, u64>,
     copy_decision_paused: bool,
-    copy_decision_paused_global: bool,
-    copy_decision_paused_subject: bool,
     dead_snapshots: std::collections::HashMap<u64, DeadSnapshot>,
     next_dead_snapshot_id: u64,
     dead_record_failures: Vec<(String, String, u64)>,
@@ -311,7 +311,6 @@ impl TestFaultRegistry {
             before_apply_worker: None,
             after_acquire_holds: 0,
             after_acquire_paused: false,
-            after_acquire_attempt: None,
             post_success_holds: 0,
             post_success_paused: false,
             post_success_attempt: None,
@@ -322,15 +321,12 @@ impl TestFaultRegistry {
             verify_before_sn_log: Vec::new(),
             verify_before_sn_seq: 0,
             verify_before_sn_armed: std::collections::HashSet::new(),
-            stale_pre_ack_holds: 0,
-            stale_pre_ack_paused: false,
             stale_pre_ack_log: Vec::new(),
-            stale_pre_ack_seq: 0,
             stale_pre_ack_armed: std::collections::HashSet::new(),
-            local_hash_after_acquire_holds: 0,
+            push_before_update_log: Vec::new(),
+            push_before_update_armed: std::collections::HashSet::new(),
             local_hash_after_acquire_paused: false,
             local_hash_after_acquire_log: Vec::new(),
-            local_hash_after_acquire_seq: 0,
             local_hash_after_acquire_armed: std::collections::HashSet::new(),
             single_push_attempts: std::collections::HashMap::new(),
             pre_purge_holds: 0,
@@ -344,10 +340,11 @@ impl TestFaultRegistry {
             fail_next_get_ledger_resolve: false,
             update_retry_exhausted_holds: 0,
             update_retry_exhausted_paused: false,
-            tracker_sync_version_holds: 0,
             tracker_sync_version_hold_nonces: Vec::new(),
             tracker_sync_version_paused: false,
             dead_supervised_rounds: Vec::new(),
+            direct_request_origins: Vec::new(),
+            receipt_ownership_replays: Vec::new(),
             fail_next_sink: false,
             fail_next_node_register: false,
             update_pending_targets: std::collections::HashMap::new(),
@@ -357,11 +354,9 @@ impl TestFaultRegistry {
             stale_read_faults: Vec::new(),
             copy_decisions: Vec::new(),
             copy_decisions_detailed: Vec::new(),
+            copy_successes: Vec::new(),
             copy_decision_holds: 0,
-            copy_decision_holds_by_worker: std::collections::HashMap::new(),
             copy_decision_paused: false,
-            copy_decision_paused_global: false,
-            copy_decision_paused_subject: false,
             dead_snapshots: std::collections::HashMap::new(),
             next_dead_snapshot_id: 0,
             dead_record_failures: Vec::new(),
@@ -466,13 +461,8 @@ impl TestFaultRegistry {
     /// Records a post-acquire barrier hit: the copy owns its lease
     /// but has not applied anything yet. Lets a test interleave a
     /// concurrent attempt while the guard is provably held.
-    pub fn note_after_acquire_hold(&mut self, attempt: u64) {
+    pub fn note_after_acquire_hold(&mut self, _attempt: u64) {
         self.after_acquire_holds += 1;
-        self.after_acquire_attempt.get_or_insert(attempt);
-    }
-
-    pub fn after_acquire_attempt(&self) -> Option<u64> {
-        self.after_acquire_attempt
     }
 
     pub fn after_acquire_hold_count(&self) -> u64 {
@@ -522,16 +512,6 @@ impl TestFaultRegistry {
 
     pub fn single_updated_paused(&self) -> bool {
         self.single_updated_paused
-    }
-
-    /// Records an aux-evidence pre-read barrier hit: verification of
-    /// a transfer hint parked before reading the local tip, so a test
-    /// can apply a concurrent same-SN variant first and prove the
-    /// late hint is judged against the winner, never by SN alone.
-    /// Keeps the legacy global counter for older barriers and records
-    /// the identified (subject, transfer hash, worker) hit separately.
-    pub fn note_verify_before_sn_hold(&mut self) {
-        self.verify_before_sn_holds += 1;
     }
 
     /// Records an identified pre-update hold: subject, transfer hash,
@@ -618,18 +598,6 @@ impl TestFaultRegistry {
         self.verify_before_sn_paused = paused;
     }
 
-    pub fn verify_before_sn_paused(&self) -> bool {
-        self.verify_before_sn_paused
-    }
-
-    /// Records a stale pre-ACK barrier hit: a same-SN push that lost
-    /// the apply race parks before re-reading the local tip, so a test
-    /// can drive the divergent variant to the hash comparison that
-    /// must deny the ACK without effects.
-    pub fn note_stale_pre_ack_hold(&mut self) {
-        self.stale_pre_ack_holds += 1;
-    }
-
     /// Records an identified post-update hold: subject, received hash,
     /// worker path and the processing attempt. Recorded only when the
     /// matching pause is armed, so a winner that never parked can never
@@ -641,10 +609,6 @@ impl TestFaultRegistry {
         worker: String,
         attempt: u64,
     ) {
-        self.stale_pre_ack_holds += 1;
-        let seq = self.stale_pre_ack_seq;
-        self.stale_pre_ack_seq += 1;
-        let _ = seq;
         self.stale_pre_ack_log
             .push((subject_id, hash, worker, attempt));
     }
@@ -673,39 +637,73 @@ impl TestFaultRegistry {
     }
 
     /// Whether the post-update barrier is armed for this hash on this
-    /// worker: legacy global pause or an exact armed entry.
+    /// worker.
     pub fn stale_pre_ack_paused_for(
         &self,
         subject_id: &str,
         hash: &str,
         worker: &str,
     ) -> bool {
-        self.stale_pre_ack_paused
-            || self.stale_pre_ack_armed.contains(&(
-                subject_id.to_owned(),
-                hash.to_owned(),
-                worker.to_owned(),
-            ))
+        self.stale_pre_ack_armed.contains(&(
+            subject_id.to_owned(),
+            hash.to_owned(),
+            worker.to_owned(),
+        ))
     }
 
-    pub fn stale_pre_ack_hold_count(&self) -> u64 {
-        self.stale_pre_ack_holds
+    /// Records an identified pre-update hold: subject, received hash,
+    /// worker path and the processing attempt. Recorded only when the
+    /// matching pause is armed, so the winner's flow can never satisfy
+    /// a divergent hint's barrier.
+    pub fn note_push_before_update_hold_for(
+        &mut self,
+        subject_id: String,
+        hash: String,
+        worker: String,
+        attempt: u64,
+    ) {
+        self.push_before_update_log
+            .push((subject_id, hash, worker, attempt));
     }
 
-    pub fn set_stale_pre_ack_paused(&mut self, paused: bool) {
-        self.stale_pre_ack_paused = paused;
+    /// Every identified pre-update hold as
+    /// (subject, received hash, worker, attempt) in park order.
+    pub fn push_before_update_holds(
+        &self,
+    ) -> Vec<(String, String, String, u64)> {
+        self.push_before_update_log.clone()
     }
 
-    pub fn stale_pre_ack_paused(&self) -> bool {
-        self.stale_pre_ack_paused
+    /// Arms or releases the pre-update barrier for one received hash
+    /// on one worker.
+    pub fn set_push_before_update_paused_for(
+        &mut self,
+        subject_id: String,
+        hash: String,
+        worker: String,
+        paused: bool,
+    ) {
+        let key = (subject_id, hash, worker);
+        if paused {
+            self.push_before_update_armed.insert(key);
+        } else {
+            self.push_before_update_armed.remove(&key);
+        }
     }
 
-    pub fn note_local_hash_after_acquire_hold(&mut self) {
-        self.local_hash_after_acquire_holds += 1;
-    }
-
-    pub fn local_hash_after_acquire_hold_count(&self) -> u64 {
-        self.local_hash_after_acquire_holds
+    /// Whether the pre-update barrier is armed for this hash on this
+    /// worker.
+    pub fn push_before_update_paused_for(
+        &self,
+        subject_id: &str,
+        hash: &str,
+        worker: &str,
+    ) -> bool {
+        self.push_before_update_armed.contains(&(
+            subject_id.to_owned(),
+            hash.to_owned(),
+            worker.to_owned(),
+        ))
     }
 
     pub fn set_local_hash_after_acquire_paused(&mut self, paused: bool) {
@@ -717,28 +715,24 @@ impl TestFaultRegistry {
     }
 
     /// Records an identified after-acquire hold: subject, transfer
-    /// hash, worker path and the processing attempt. Recorded only
-    /// when the matching pause is armed.
+    /// hash, worker path, processing attempt and exact lease requester.
     pub fn note_local_hash_after_acquire_hold_for(
         &mut self,
         subject_id: String,
         hash: String,
         worker: String,
         attempt: u64,
+        requester: String,
     ) {
-        self.local_hash_after_acquire_holds += 1;
-        let seq = self.local_hash_after_acquire_seq;
-        self.local_hash_after_acquire_seq += 1;
-        let _ = seq;
         self.local_hash_after_acquire_log
-            .push((subject_id, hash, worker, attempt));
+            .push((subject_id, hash, worker, attempt, requester));
     }
 
     /// Every identified after-acquire hold as
-    /// (subject, transfer hash, worker, attempt) in park order.
+    /// (subject, transfer hash, worker, attempt, requester), in park order.
     pub fn local_hash_after_acquire_holds(
         &self,
-    ) -> Vec<(String, String, String, u64)> {
+    ) -> Vec<(String, String, String, u64, String)> {
         self.local_hash_after_acquire_log.clone()
     }
 
@@ -919,12 +913,7 @@ impl TestFaultRegistry {
     }
 
     pub fn note_tracker_sync_version_hold(&mut self, nonce: u64) {
-        self.tracker_sync_version_holds += 1;
         self.tracker_sync_version_hold_nonces.push(nonce);
-    }
-
-    pub fn tracker_sync_version_hold_count(&self) -> u64 {
-        self.tracker_sync_version_holds
     }
 
     /// Nonces parked at the version/listing boundary, in park order.
@@ -962,6 +951,68 @@ impl TestFaultRegistry {
             .any(|(subject, generation_, _)| {
                 subject == subject_id && *generation_ == generation
             })
+    }
+
+    /// Records a direct single-witness Request origin handled by a
+    /// request manager: request, governance, witness peer and the
+    /// explicit origin mode. Lets a test prove the pull came from the
+    /// direct single-witness branch of `init_update` instead of only
+    /// matching its wire shape, which version-sync also emits.
+    pub fn note_direct_request_origin(
+        &mut self,
+        request_id: String,
+        governance_id: String,
+        witness: String,
+        mode: String,
+    ) {
+        self.direct_request_origins.push((
+            request_id,
+            governance_id,
+            witness,
+            mode,
+        ));
+    }
+
+    /// Every recorded direct single-witness Request origin, in
+    /// recording order.
+    pub fn direct_request_origins(
+        &self,
+    ) -> Vec<(String, String, String, String)> {
+        self.direct_request_origins.clone()
+    }
+
+    /// Records the ownership vector built by the receipt replay's first
+    /// pass, before visibility is evaluated. This is the local `working`
+    /// vector, not the register subsequently persisted by tracker messages.
+    pub fn note_receipt_ownership_replay(
+        &mut self,
+        subject_id: String,
+        node: String,
+        stored_exists: bool,
+        base_stints: usize,
+        stints: Vec<OwnershipStintSnapshot>,
+    ) {
+        self.receipt_ownership_replays.push((
+            subject_id,
+            node,
+            stored_exists,
+            base_stints,
+            stints,
+        ));
+    }
+
+    /// Receipt replay snapshots for one subject, in recording order.
+    pub fn receipt_ownership_replays(
+        &self,
+        subject_id: &str,
+    ) -> Vec<(String, bool, usize, Vec<OwnershipStintSnapshot>)> {
+        self.receipt_ownership_replays
+            .iter()
+            .filter(|(subject, _, _, _, _)| subject == subject_id)
+            .map(|(_, node, stored_exists, base_stints, stints)| {
+                (node.clone(), *stored_exists, *base_stints, stints.clone())
+            })
+            .collect()
     }
 
     pub fn set_tracker_sync_version_paused(&mut self, paused: bool) {
@@ -1074,26 +1125,20 @@ impl TestFaultRegistry {
         self.copy_decision_holds += 1;
     }
 
-    /// Records a hold at the copy decision boundary for one worker
-    /// path, so a test can prove which distributor parked.
-    pub fn note_copy_decision_hold_for(&mut self, worker: String) {
-        self.copy_decision_holds += 1;
-        *self
-            .copy_decision_holds_by_worker
-            .entry(worker)
-            .or_insert(0) += 1;
-    }
-
-    /// Holds parked at the copy decision boundary for one worker path.
-    pub fn copy_decision_hold_count_for(&self, worker: &str) -> u64 {
-        self.copy_decision_holds_by_worker
-            .get(worker)
-            .copied()
-            .unwrap_or(0)
-    }
-
     pub fn copy_decision_hold_count(&self) -> u64 {
         self.copy_decision_holds
+    }
+
+    /// Records a successful copy step for one subject and attempt.
+    /// Lets a test prove a divergent attempt never succeeded while
+    /// the genuine one did.
+    pub fn note_copy_success(&mut self, subject_id: String, attempt: u64) {
+        self.copy_successes.push((subject_id, attempt));
+    }
+
+    /// Every recorded copy success as (subject, attempt) in order.
+    pub fn copy_successes(&self) -> Vec<(String, u64)> {
+        self.copy_successes.clone()
     }
 
     pub fn set_copy_decision_paused(&mut self, paused: bool) {
@@ -1102,31 +1147,6 @@ impl TestFaultRegistry {
 
     pub fn copy_decision_paused(&self) -> bool {
         self.copy_decision_paused
-    }
-
-    /// Parks only the node-level distributor at the copy decision
-    /// boundary; the per-subject path stays free, and vice versa.
-    pub fn set_copy_decision_paused_global(&mut self, paused: bool) {
-        self.copy_decision_paused_global = paused;
-    }
-
-    /// Parks only per-subject distributors at the copy decision boundary.
-    pub fn set_copy_decision_paused_subject(&mut self, paused: bool) {
-        self.copy_decision_paused_subject = paused;
-    }
-
-    /// Whether the worker at this path must park at the copy
-    /// decision boundary: global and per-subject pauses are
-    /// independent, plus the legacy joint pause.
-    pub fn copy_decision_paused_for(&self, worker_path: &str) -> bool {
-        if self.copy_decision_paused {
-            return true;
-        }
-        if worker_path.ends_with("/distributor") {
-            self.copy_decision_paused_global
-        } else {
-            self.copy_decision_paused_subject
-        }
     }
 
     /// Records a processed copy decision: subject, applied tip and
@@ -1354,6 +1374,113 @@ impl TestFaultRegistry {
             .collect()
     }
 
+    /// Real ledger responses currently held inbound: generation, ledger
+    /// tip and event count. Decoding happens only for this test query;
+    /// releases reinject the original bytes unchanged.
+    pub fn held_ledger_response_rounds(
+        &self,
+        subject_id: &DigestIdentifier,
+    ) -> Vec<(u64, Option<u64>, usize)> {
+        self.held
+            .iter()
+            .filter_map(|held| {
+                let HeldMessage::Inbound { raw, .. } = held else {
+                    return None;
+                };
+                let message: NetworkMessage =
+                    rmp_serde::from_slice(raw).ok()?;
+                let ActorMessage::DistributionLedgerRes { ledger, .. } =
+                    message.message
+                else {
+                    return None;
+                };
+                if ledger.first().map(|event| event.get_subject_id()).as_ref()
+                    != Some(subject_id)
+                {
+                    return None;
+                }
+                let tip = ledger.last().map(|event| event.sn);
+                Some((message.info.version, tip, ledger.len()))
+            })
+            .collect()
+    }
+
+    /// Releases one held request generation without touching the other
+    /// held messages. Its Hold rule is removed so the same wire message
+    /// cannot be captured again during re-injection.
+    pub fn take_held_ledger_request(
+        &mut self,
+        subject_id: &DigestIdentifier,
+        generation: u64,
+    ) -> Option<Command<NetworkMessage>> {
+        let index = self.held.iter().position(|held| {
+            let HeldMessage::Outbound { message } = held else {
+                return false;
+            };
+            message.info.version == generation
+                && matches!(
+                    &message.message,
+                    ActorMessage::DistributionLedgerReq {
+                        subject_id: request_subject,
+                        ..
+                    } if request_subject == subject_id
+                )
+        })?;
+        self.rules.retain(|rule| {
+            !(rule.direction == FaultDirection::Outbound
+                && rule.message == FaultMessage::DistributionLedgerReq
+                && rule.action == FaultAction::Hold)
+        });
+        let HeldMessage::Outbound { message } = self.held.remove(index) else {
+            return None;
+        };
+        Some(Command::SendMessage {
+            delivery: delivery_of(&message.message),
+            message,
+        })
+    }
+
+    /// Releases one held response generation as the original inbound
+    /// bytes. Other requests and responses stay parked.
+    pub fn take_held_ledger_response(
+        &mut self,
+        subject_id: &DigestIdentifier,
+        generation: u64,
+    ) -> Option<Command<NetworkMessage>> {
+        let index = self.held.iter().position(|held| {
+            let HeldMessage::Inbound { raw, .. } = held else {
+                return false;
+            };
+            let Ok(message) = rmp_serde::from_slice::<NetworkMessage>(raw)
+            else {
+                return false;
+            };
+            message.info.version == generation
+                && matches!(
+                    &message.message,
+                    ActorMessage::DistributionLedgerRes { ledger, .. }
+                        if ledger
+                            .first()
+                            .map(|event| event.get_subject_id())
+                            .as_ref()
+                            == Some(subject_id)
+                )
+        })?;
+        self.rules.retain(|rule| {
+            !(rule.direction == FaultDirection::Inbound
+                && rule.message == FaultMessage::DistributionLedgerRes
+                && rule.action == FaultAction::Hold)
+        });
+        let HeldMessage::Inbound { sender, raw } = self.held.remove(index)
+        else {
+            return None;
+        };
+        Some(Command::ReceivedMessage {
+            sender,
+            message: raw,
+        })
+    }
+
     /// Finds the first live rule matching the traffic and consumes one
     /// of its occurrences.
     fn take_matching(
@@ -1468,11 +1595,6 @@ impl TestFaultRegistry {
                 }
             })
             .collect()
-    }
-
-    /// The node's own outbound command channel.
-    pub fn control_sender(&self) -> mpsc::Sender<Command<NetworkMessage>> {
-        self.outbound.clone()
     }
 
     /// The node's own inbound command channel.

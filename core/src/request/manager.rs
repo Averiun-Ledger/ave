@@ -1807,6 +1807,32 @@ impl RequestManager {
         Ok(())
     }
 
+    /// Test-only record of a direct single-witness Request origin,
+    /// taken inside the `witnesses.len() == 1` branch of `init_update`
+    /// before the pull is sent. Production logic is untouched.
+    #[cfg(feature = "test")]
+    fn note_direct_request_origin(
+        ctx: &ActorContext<Self>,
+        request_id: &DigestIdentifier,
+        governance_id: &DigestIdentifier,
+        witness: &PublicKey,
+    ) {
+        if let Some(faults) = ctx
+            .system()
+            .get_helper::<crate::helpers::network::test_faults::SharedFaultRegistry>(
+                "test_faults",
+            )
+            && let Ok(mut faults) = faults.lock()
+        {
+            faults.note_direct_request_origin(
+                request_id.to_string(),
+                governance_id.to_string(),
+                witness.to_string(),
+                "DirectRequest".to_owned(),
+            );
+        }
+    }
+
     async fn init_update(
         &self,
         ctx: &mut ActorContext<Self>,
@@ -1872,6 +1898,13 @@ impl RequestManager {
                     governance_id
                 ),
             };
+            #[cfg(feature = "test")]
+            Self::note_direct_request_origin(
+                ctx,
+                &self.id,
+                governance_id,
+                objective,
+            );
 
             let message = ActorMessage::DistributionLedgerReq {
                 actual_sn: Some(gov_sn),

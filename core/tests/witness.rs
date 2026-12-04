@@ -15323,6 +15323,7 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
     get_subject(&carol, subject_id.clone(), Some(8), true)
         .await
         .unwrap();
+
     // Two more rejected proposals after the first one: every new
     // stint continues the same open reign instead of inheriting the
     // previous Reject exit.
@@ -15571,6 +15572,100 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
         json!({"ModOne": {"data": 6}}),
         &["agua"],
     );
+    let (_, _, _, nora_stints) = new_nora
+        .test_witnesses_ownership(&governance_id, subject_id.clone())
+        .await
+        .unwrap();
+
+    let tracker_ledger = bob
+        .test_get_tracker_ledger(subject_id.clone(), tip_after_streak_confirm)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker_ledger.len(),
+        (tip_after_streak_confirm + 1) as usize,
+        "the serving ledger must cover the whole streak"
+    );
+    let base_ledger: Vec<_> = tracker_ledger
+        .iter()
+        .filter(|event| event.sn <= 8)
+        .cloned()
+        .collect();
+    assert_eq!(base_ledger.len(), 9);
+    assert_eq!(base_ledger.last().map(|event| event.sn), Some(8));
+    new_nora
+        .test_seed_receipt_ownership_base(
+            &governance_id,
+            subject_id.clone(),
+            base_ledger,
+        )
+        .await
+        .unwrap();
+    let replay_suffix: Vec<_> = tracker_ledger
+        .iter()
+        .filter(|event| event.sn > 8)
+        .cloned()
+        .collect();
+    assert_eq!(
+        replay_suffix
+            .iter()
+            .map(|event| event.sn)
+            .collect::<Vec<_>>(),
+        (9..=tip_after_streak_confirm).collect::<Vec<_>>()
+    );
+    let replay_modes = new_nora
+        .test_receipt_delivery_modes(
+            &governance_id,
+            subject_id.clone(),
+            nora_key.clone(),
+            String::new(),
+            ave_common::SchemaType::Type("Example".to_owned()),
+            replay_suffix,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_modes.len(), (tip_after_streak_confirm - 8) as usize);
+
+    let snapshots = new_nora
+        .test_receipt_ownership_replays(subject_id.clone())
+        .await
+        .unwrap();
+    let summary: Vec<_> = snapshots
+        .iter()
+        .map(|(node, stored_exists, base_stints, stints)| {
+            (
+                node.clone(),
+                *stored_exists,
+                *base_stints,
+                stints
+                    .iter()
+                    .map(|stint| (stint.2, stint.3, stint.4.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let (node, stored_exists, base_stints, replay_stints) = snapshots
+        .into_iter()
+        .rev()
+        .find(|(_, stored_exists, base_stints, stints)| {
+            *stored_exists
+                && *base_stints < stints.len()
+                && stints.len() >= 4
+                && stints[stints.len() - 4..]
+                    .iter()
+                    .map(|stint| stint.4.as_str())
+                    .eq(["Rejected", "Rejected", "Rejected", "Confirmed"])
+        })
+        .unwrap_or_else(|| {
+            panic!("stored-base Confirm replay missing: {summary:?}")
+        });
+    assert!(stored_exists);
+    assert!(
+        base_stints < replay_stints.len(),
+        "the stored-base replay must append ownership transitions"
+    );
+    assert_eq!(node, nora_key.to_string());
+    let receipt_replays = vec![("nora", replay_stints)];
     node_new_nora.token.cancel();
     join_all(node_new_nora.handler.iter_mut()).await;
 
@@ -15630,24 +15725,66 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
     .await
     .unwrap();
     assert_tracker_fact_opaque(&rebuilt_e[6].event, &["agua"]).unwrap();
-    // Same streak read through two more real routes: rebuilt from
-    // ledger and event-by-event incremental apply must both keep the
-    // open reign at SN6. The receipt replay is already covered by the
-    // fresh-node copy above converging to the same ledger.
-    let tracker_ledger = bob
-        .test_get_tracker_ledger(subject_id.clone(), tip_after_streak_confirm)
+    let (_, _, _, emma_stints) = new_emma
+        .test_witnesses_ownership(&governance_id, subject_id.clone())
+        .await
+        .unwrap();
+
+    // Same streak read through every real route: rebuilt from the
+    // ledger, event-by-event incremental apply, the captured local
+    // receipt replay, both fresh persisted registers and the live
+    // register must all keep the open reign at SN6 with identical
+    // seven-field stint vectors.
+    let rebuilt_stints = alice
+        .test_rebuilt_ownership_stints(
+            subject_id.clone(),
+            tracker_ledger.clone(),
+        )
+        .await
+        .expect("rebuilt stints must be readable");
+    let incremental_stints = alice
+        .test_incremental_ownership_stints(tracker_ledger)
+        .await
+        .expect("incremental stints must be readable");
+    let (_, _, _, live_stints) = alice
+        .test_witnesses_ownership(&governance_id, subject_id.clone())
         .await
         .unwrap();
     assert_eq!(
-        tracker_ledger.len(),
-        (tip_after_streak_confirm + 1) as usize,
-        "the serving ledger must cover the whole streak"
+        rebuilt_stints, incremental_stints,
+        "rebuild and incremental apply must agree, got {rebuilt_stints:?} vs {incremental_stints:?}"
     );
-    let rebuilt_stints = alice
-        .test_witnesses_ownership(&governance_id, subject_id.clone())
-        .await
-        .unwrap()
-        .3;
+    for (label, replay_stints) in &receipt_replays {
+        assert_eq!(
+            &rebuilt_stints, replay_stints,
+            "access_engine replay on {label} must match every field of the rebuild"
+        );
+        let tail = &replay_stints[replay_stints.len() - 4..];
+        assert_eq!(
+            tail.iter().map(|stint| stint.3).collect::<Vec<_>>(),
+            vec![6, 6, 6, 6],
+            "{label} replay must keep the open reign through the whole tail"
+        );
+        assert_eq!(
+            tail.iter()
+                .map(|stint| stint.4.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Rejected", "Rejected", "Rejected", "Confirmed"],
+            "{label} replay comparison must not be vacuous"
+        );
+    }
+    assert_eq!(
+        rebuilt_stints, nora_stints,
+        "the fresh persisted register must match the rebuild, got {rebuilt_stints:?} vs {nora_stints:?}"
+    );
+    assert_eq!(
+        rebuilt_stints, emma_stints,
+        "the second fresh persisted register must match the rebuild, got {rebuilt_stints:?} vs {emma_stints:?}"
+    );
+    assert_eq!(
+        rebuilt_stints, live_stints,
+        "the live register must match the rebuild, got {rebuilt_stints:?} vs {live_stints:?}"
+    );
     let rebuilt_rejects: Vec<u64> = rebuilt_stints
         .iter()
         .filter(|(_, _, _, _, outcome, _, _)| outcome == "Rejected")
@@ -15656,7 +15793,7 @@ async fn repeated_reign_reject_does_not_change_grant_scope() {
     assert_eq!(
         rebuilt_rejects,
         vec![6, 6, 6],
-        "live ownership must keep the open reign, got {rebuilt_rejects:?}"
+        "rebuilt ownership must keep the open reign, got {rebuilt_rejects:?}"
     );
     assert_eq!(rebuilt_stints.last().expect("confirm").4, "Confirmed",);
     assert_eq!(rebuilt_stints.last().expect("confirm").3, 6);

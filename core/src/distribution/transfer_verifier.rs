@@ -900,7 +900,6 @@ impl TransferVerifier {
                         #[cfg(feature = "test")]
                         {
                             use crate::helpers::network::test_faults::SharedFaultRegistry;
-                            let mut noted = false;
                             loop {
                                 let paused = ctx
                                     .system()
@@ -908,13 +907,7 @@ impl TransferVerifier {
                                         "test_faults",
                                     )
                                     .and_then(|registry| {
-                                        registry.lock().ok().map(|mut faults| {
-                                            if !noted {
-                                                faults
-                                                    .note_local_hash_after_acquire_hold(
-                                                    );
-                                                noted = true;
-                                            }
+                                        registry.lock().ok().map(|faults| {
                                             faults
                                                 .local_hash_after_acquire_paused(
                                                 )

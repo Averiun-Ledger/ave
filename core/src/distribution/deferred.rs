@@ -808,7 +808,6 @@ mod tests {
 #[derive(Debug, Default)]
 pub(crate) struct DeferredStatsRegistry {
     live: HashMap<DigestIdentifier, (u64, u64)>,
-    stored: HashMap<DigestIdentifier, (u64, u64)>,
 }
 
 #[cfg(feature = "test")]
@@ -819,16 +818,13 @@ impl DeferredStatsRegistry {
         live_events: u64,
         live_bytes: u64,
         stored_events: u64,
-        stored_bytes: u64,
+        _stored_bytes: u64,
     ) {
         if stored_events == 0 {
             self.live.remove(subject_id);
-            self.stored.remove(subject_id);
         } else {
             self.live
                 .insert(subject_id.clone(), (live_events, live_bytes));
-            self.stored
-                .insert(subject_id.clone(), (stored_events, stored_bytes));
         }
     }
 
@@ -837,18 +833,6 @@ impl DeferredStatsRegistry {
         let mut events = 0u64;
         let mut bytes = 0u64;
         for (_, (entry_events, entry_bytes)) in self.live.iter() {
-            subjects += 1;
-            events += *entry_events;
-            bytes += *entry_bytes;
-        }
-        (subjects, events, bytes)
-    }
-
-    pub(crate) fn snapshot_retained(&self) -> (usize, u64, u64) {
-        let mut subjects = 0usize;
-        let mut events = 0u64;
-        let mut bytes = 0u64;
-        for (_, (entry_events, entry_bytes)) in self.stored.iter() {
             subjects += 1;
             events += *entry_events;
             bytes += *entry_bytes;
