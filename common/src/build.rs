@@ -46,9 +46,8 @@ pub mod profile {
 
 /// A frozen dependency set: versioned file plus its provenance, so
 /// anyone can tell WHICH set a pin builds with and where it came
-/// from. New sets add a file (`contract-vN.Cargo.lock`) and an arm
-///
-/// below — files are never overwritten, versions never reused.
+/// from. In the current development phase v1 is refreshed in place
+/// and its registry hash is updated atomically.
 #[derive(Debug, Clone, Copy)]
 pub struct FrozenLockfile {
     /// Monotonic version, 1-based. Bumped only by freezing a new set.
@@ -65,14 +64,14 @@ pub struct FrozenLockfile {
 /// fresh", the pre-pins behavior kept for pins without a frozen set.
 /// A pin with a frozen set always builds with `--locked` against it,
 /// so dependency versions can never drift across machines or time.
-/// Versions resolve through the registry table (one source), files
-/// below are append-only.
+/// Versions resolve through the registry table (one source), with
+/// v1 refreshed until compatibility requires a separate lockfile.
 pub fn pin_lockfile(id: &str) -> Option<FrozenLockfile> {
     let version = crate::registry::pin_lockfile_version(id)?;
     let (content, provenance) = match version {
         1 => (
             include_str!("../pins/contract-v1.Cargo.lock"),
-            "cargo-generate-lockfile/1.98.1 template=CONTRACT_CARGO_TOML+chrono sdk=0.8.0 date=2026-10-18",
+            "cargo-generate-lockfile/1.99.0 template=CONTRACT_CARGO_TOML+chrono sdk=0.8.0 date=2026-12-09",
         ),
         _ => return None,
     };
@@ -120,9 +119,8 @@ pub fn blake3_hex(bytes: &[u8]) -> String {
 
 /// The shared frozen set itself, for tools that provision a new pin
 /// reusing the current dependencies (the common case: new rustc, same
-/// deps). New dependency sets get their own versioned file + match
-///
-/// arm in `pin_lockfile` instead — never an overwrite.
+/// deps). Dependency refreshes replace v1 and its registered hash;
+/// a separate lockfile is only needed for incompatible dependency sets.
 pub const fn shared_contract_lockfile() -> &'static str {
     include_str!("../pins/contract-v1.Cargo.lock")
 }

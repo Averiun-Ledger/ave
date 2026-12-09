@@ -749,11 +749,11 @@ mod tests {
         assert_eq!(entry.sdk_version, "0.8.0");
         assert_eq!(
             entry.cargo_config_hash,
-            "fe0e35ce03729266e3423466f3135885995f5b5a1d691b9d9d6c2da55d4ee2b0"
+            "57a844b9184a0930bb77c840b5f3104a3db07357d48551bb96851e04170265a2"
         );
         assert_eq!(
             entry.lock_hash,
-            "e4c21c871e7e7ce8a532602d5bf469f15f92a900cac6515d55881f2cc8f6e7e7"
+            "dcabf1637fa121329e54ed954139cd4bb70f903c71fe89b526e24adae66a8ee2"
         );
 
         let entry = super::toolchain_info("rust-1.98.1_sdk-0.8.0_wasm32")
@@ -762,11 +762,11 @@ mod tests {
         assert_eq!(entry.sdk_version, "0.8.0");
         assert_eq!(
             entry.cargo_config_hash,
-            "fe0e35ce03729266e3423466f3135885995f5b5a1d691b9d9d6c2da55d4ee2b0"
+            "57a844b9184a0930bb77c840b5f3104a3db07357d48551bb96851e04170265a2"
         );
         assert_eq!(
             entry.lock_hash,
-            "e4c21c871e7e7ce8a532602d5bf469f15f92a900cac6515d55881f2cc8f6e7e7"
+            "dcabf1637fa121329e54ed954139cd4bb70f903c71fe89b526e24adae66a8ee2"
         );
 
         assert!(super::toolchain_info("rust-9.99-ficticio").is_none());
