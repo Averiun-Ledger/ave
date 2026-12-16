@@ -437,6 +437,7 @@ impl Handler<Self> for SinkWorker {
                                     subject_id: subject_id.clone(),
                                     sn,
                                     reason: "sink unhealthy".into(),
+                                    from_catch_up: false,
                                 })
                                 .await
                             {
@@ -1077,6 +1078,7 @@ impl Handler<Self> for SinkWorker {
                                 subject_id: subject_id.clone(),
                                 sn,
                                 reason: reason.clone(),
+                                from_catch_up,
                             })
                             .await
                         {
@@ -1130,6 +1132,7 @@ impl Handler<Self> for SinkWorker {
                                 subject_id: subject_id.clone(),
                                 sn,
                                 error: error.clone(),
+                                from_catch_up,
                             })
                             .await
                         {

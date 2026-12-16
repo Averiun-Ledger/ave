@@ -2341,6 +2341,7 @@ async fn test_approval_forged_votes_ignored() {
     )
     .await
     .unwrap();
+    wait_subject_sn(&owner, governance_id.clone(), 1, 30).await;
 
     let request_id = emit_fact(
         &owner,

@@ -961,6 +961,33 @@ pub mod tests {
         }
     }
 
+    /// Waits until the request reaches a terminal state.
+    async fn wait_request_finished(
+        tracking_actor: &ActorRef<RequestTracking>,
+        request_id: DigestIdentifier,
+    ) {
+        loop {
+            let terminal = matches!(
+                tracking_actor
+                    .ask(RequestTrackingMessage::SearchRequest(
+                        request_id.clone()
+                    ))
+                    .await,
+                Ok(RequestTrackingResponse::Info(state))
+                    if matches!(
+                        state.state,
+                        RequestState::Abort { .. }
+                            | RequestState::Invalid { .. }
+                            | RequestState::Finish
+                    )
+            );
+            if terminal {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
     /// Waits until the approver has registered the request as pending
     /// (manual voting). The approval request now reaches the approver
     /// from a collecting validator, asynchronously, so the test polls
@@ -1217,7 +1244,7 @@ pub mod tests {
 
         accept_pending_approval(&request_actor, &subject_id).await;
 
-        wait_request(&tracking, request_data.request_id).await;
+        wait_request_finished(&tracking, request_data.request_id).await;
 
         let GovernanceResponse::Metadata(metadata) = subject_actor
             .ask(GovernanceMessage::GetMetadata)
@@ -1847,7 +1874,7 @@ pub mod tests {
 
         accept_pending_approval(&request_actor, &subject_id).await;
 
-        wait_request(&tracking, request_data.request_id).await;
+        wait_request_finished(&tracking, request_data.request_id).await;
 
         let GovernanceResponse::Metadata(metadata) = subject_actor
             .ask(GovernanceMessage::GetMetadata)

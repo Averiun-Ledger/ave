@@ -7,7 +7,8 @@ use crate::config::{AveInternalDBConfig, AveInternalDBFeatureConfig};
 use ave_actors::SqliteManager;
 use ave_actors::{Actor, ActorContext, ActorError, EncryptedKey, MachineSpec};
 use ave_actors::{
-    Collection, DbManager, Durability, PersistentActor, State, StoreError,
+    BatchWrite, Collection, DbManager, Durability, PersistentActor, State,
+    StoreError,
 };
 #[cfg(feature = "rocksdb")]
 use ave_actors::{RocksDbManager, RocksDbStore};
@@ -169,6 +170,15 @@ impl DbManager<DbCollection, DbCollection> for Database {
         }
     }
 
+    fn batch_writer(&self) -> Option<Box<dyn BatchWrite>> {
+        match self {
+            #[cfg(feature = "rocksdb")]
+            Database::RocksDb(manager) => manager.batch_writer(),
+            #[cfg(feature = "sqlite")]
+            Self::SQLite(manager) => manager.batch_writer(),
+        }
+    }
+
     fn stop(self) -> Result<(), StoreError> {
         match self {
             #[cfg(feature = "rocksdb")]
@@ -206,6 +216,10 @@ impl DbManager<DbCollection, DbCollection> for Arc<Database> {
         prefix: &str,
     ) -> Result<DbCollection, StoreError> {
         self.as_ref().create_state(name, prefix)
+    }
+
+    fn batch_writer(&self) -> Option<Box<dyn BatchWrite>> {
+        self.as_ref().batch_writer()
     }
 
     fn stop(self) -> Result<(), StoreError>
@@ -346,6 +360,21 @@ impl State for DbCollection {
             DbCollection::RocksDb(store) => State::purge(store),
             #[cfg(feature = "sqlite")]
             Self::SQLite(store) => State::purge(store),
+        }
+    }
+
+    fn compare_and_swap(
+        &mut self,
+        old: Option<&[u8]>,
+        new: &[u8],
+    ) -> Result<bool, StoreError> {
+        match self {
+            #[cfg(feature = "rocksdb")]
+            DbCollection::RocksDb(store) => {
+                State::compare_and_swap(store, old, new)
+            }
+            #[cfg(feature = "sqlite")]
+            Self::SQLite(store) => State::compare_and_swap(store, old, new),
         }
     }
 }

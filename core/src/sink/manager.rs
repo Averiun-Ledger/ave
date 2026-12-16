@@ -293,6 +293,9 @@ pub enum SinkWorkerError {
         subject_id: String,
         sn: u64,
         reason: String,
+        /// `true` when the failure came from a catch-up delivery; only
+        /// catch-up failures clear the manager's in-flight marker.
+        from_catch_up: bool,
     },
     /// Authentication failed and the event could not be delivered.
     AuthFailed {
@@ -300,6 +303,9 @@ pub enum SinkWorkerError {
         subject_id: String,
         sn: u64,
         error: String,
+        /// `true` when the failure came from a catch-up delivery; only
+        /// catch-up failures clear the manager's in-flight marker.
+        from_catch_up: bool,
     },
     /// The sink is blocked due to a permanent error.
     Blocked {
@@ -1143,6 +1149,7 @@ impl Handler<Self> for SinkManager {
                 subject_id,
                 sn,
                 reason,
+                from_catch_up,
             } => {
                 warn!(
                     msg_type = "DeliveryFailed",
@@ -1154,8 +1161,13 @@ impl Handler<Self> for SinkManager {
                 );
                 Arc::make_mut(&mut self.last_errors)
                     .insert(sink.clone(), reason.clone());
-                Arc::make_mut(&mut self.catch_up_in_flight)
-                    .remove(&(sink.clone(), subject_id.clone()));
+                // A live-delivery failure must not clear a catch-up that is
+                // still running for the same subject: removing its marker
+                // would let progress updates launch a duplicate catch-up.
+                if from_catch_up {
+                    Arc::make_mut(&mut self.catch_up_in_flight)
+                        .remove(&(sink.clone(), subject_id.clone()));
+                }
                 self.try_insert_lagging(&sink, subject_id.clone());
                 // If the sink has lagging subjects, schedule periodic healthchecks
                 // to detect when the sink recovers.  The worker will be idle and
@@ -1174,6 +1186,7 @@ impl Handler<Self> for SinkManager {
                 subject_id,
                 sn,
                 error,
+                from_catch_up,
             } => {
                 // CR-3: Do NOT advance cursor on auth failure — the event will be
                 // retried once credentials are fixed (via catch-up / lagging).
@@ -1187,8 +1200,10 @@ impl Handler<Self> for SinkManager {
                 );
                 Arc::make_mut(&mut self.last_errors)
                     .insert(sink.clone(), error.clone());
-                Arc::make_mut(&mut self.catch_up_in_flight)
-                    .remove(&(sink.clone(), subject_id.clone()));
+                if from_catch_up {
+                    Arc::make_mut(&mut self.catch_up_in_flight)
+                        .remove(&(sink.clone(), subject_id.clone()));
+                }
                 self.try_insert_lagging(&sink, subject_id.clone());
                 if let Some(subjects) = self.lagging.get(&sink).cloned() {
                     let subjects: Vec<String> = subjects.into_iter().collect();

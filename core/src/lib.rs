@@ -5642,13 +5642,7 @@ impl Api {
         let guard = stats
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok((
-            guard.assemblies,
-            guard.ready_mains,
-            guard.ready_auxes,
-            guard.decode_attempts,
-            guard.expired,
-        ))
+        Ok(guard.totals())
     }
 
     /// Total fragment assemblies held across workers: in-flight plus

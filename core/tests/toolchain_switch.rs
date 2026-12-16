@@ -516,11 +516,16 @@ async fn test_pin_switch_denied_keeps_previous_version() {
         node,
         governance_id.clone(),
         ApprovalStateRes::Rejected,
-        request_id,
+        request_id.clone(),
         true,
     )
     .await
     .unwrap();
+    // The vote is processed asynchronously and a rejected governance
+    // fact still commits as a failed ledger event: wait for the real
+    // terminal state so the staged artifact sweep has completed before
+    // inspecting disk.
+    wait_state(node, request_id, "finish").await;
 
     // Previous version intact: same bytes, no staging leftovers.
     assert_eq!(

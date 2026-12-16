@@ -7945,12 +7945,37 @@ async fn reconcile_visibility_replay_ignores_stale_sn() {
         versions.insert(1, 4);
         let mut register = HashMap::new();
         register.insert(subject_id.clone(), versions);
-        let blob = borsh::to_vec(&(SnRegMirror { register }, 0u64)).unwrap();
+        // Mirror the store's current snapshot envelope so recovery loads
+        // this map directly at the snapshot's coverage counter instead of
+        // replaying the SnRegister journal; only the map content is
+        // rolled back to SN4. The envelope is: magic, state version,
+        // coverage counter, then the Borsh-encoded (state, counter) pair.
+        const STORE_RECORD_MAGIC: &[u8] = b"AVE\x01";
+        const SNAPSHOT_STATE_VERSION: u32 = 1;
         let conn =
             rusqlite::Connection::open(witness_local_db.join("database.db"))
                 .unwrap();
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .unwrap();
+        let existing: Vec<u8> = conn
+            .query_row(
+                "SELECT value FROM sn_register_states WHERE prefix = ?1",
+                rusqlite::params![&gov_prefix],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            existing.len() >= 16 && existing.starts_with(STORE_RECORD_MAGIC),
+            "existing sn snapshot must use the versioned envelope"
+        );
+        let counter = u64::from_le_bytes(existing[8..16].try_into().unwrap());
+        let payload =
+            borsh::to_vec(&(SnRegMirror { register }, counter)).unwrap();
+        let mut blob = Vec::with_capacity(8 + 8 + payload.len());
+        blob.extend_from_slice(STORE_RECORD_MAGIC);
+        blob.extend_from_slice(&SNAPSHOT_STATE_VERSION.to_le_bytes());
+        blob.extend_from_slice(&counter.to_le_bytes());
+        blob.extend_from_slice(&payload);
         let updated = conn
             .execute(
                 "UPDATE sn_register_states SET value = ?1 WHERE prefix = ?2",
@@ -9345,7 +9370,7 @@ async fn reconcile_replays_ownership_writes_behind_visibility_tip() {
     let local_dir = tempfile::tempdir().unwrap();
     let ext_dir = tempfile::tempdir().unwrap();
     let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let (mut node, _) = create_node(CreateNodeConfig {
+    let (mut node, _node_dirs) = create_node(CreateNodeConfig {
         node_type: NodeType::Bootstrap,
         listen_address: format!("/memory/{port}"),
         always_accept: true,
@@ -9358,7 +9383,7 @@ async fn reconcile_replays_ownership_writes_behind_visibility_tip() {
 
     let alice_keys = KeyPair::Ed25519(Ed25519Signer::generate().unwrap());
     let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let (mut alice, _) = create_node(CreateNodeConfig {
+    let (mut alice, _alice_dirs) = create_node(CreateNodeConfig {
         node_type: NodeType::Addressable,
         listen_address: format!("/memory/{port}"),
         peers: vec![RoutingNode {
@@ -10409,7 +10434,7 @@ async fn reconcile_heals_missing_node_registration() {
     let local_dir = tempfile::tempdir().unwrap();
     let ext_dir = tempfile::tempdir().unwrap();
     let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let (mut node, _) = create_node(CreateNodeConfig {
+    let (mut node, _node_dirs) = create_node(CreateNodeConfig {
         node_type: NodeType::Bootstrap,
         listen_address: format!("/memory/{port}"),
         always_accept: true,

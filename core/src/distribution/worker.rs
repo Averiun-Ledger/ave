@@ -341,18 +341,56 @@ pub(crate) struct ReadyFragAux {
     expire_timer: Option<TimerKey>,
 }
 
-/// Test-only fragment reassembly counters, shared across workers via
-/// the `frag_stats` helper. Updated after every assembly mutation so
-/// tests can poll for expiry, delivery and decode behaviour without
-/// sleeps.
+/// Snapshot of one worker's fragment counters.
 #[cfg(feature = "test")]
-#[derive(Debug, Default)]
-pub(crate) struct FragStatsRegistry {
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FragStatsSnapshot {
     pub(crate) assemblies: u64,
     pub(crate) ready_mains: u64,
     pub(crate) ready_auxes: u64,
     pub(crate) decode_attempts: u64,
     pub(crate) expired: u64,
+}
+
+/// Test-only fragment reassembly counters, shared across workers via
+/// the `frag_stats` helper. Each worker records its own snapshot under
+/// its actor path; reads sum every worker so a subject that moves from
+/// the fallback node distributor to its per-subject worker keeps one
+/// coherent accounting. Updated after every assembly mutation so tests
+/// can poll for expiry, delivery and decode behaviour without sleeps.
+#[cfg(feature = "test")]
+#[derive(Debug, Default)]
+pub(crate) struct FragStatsRegistry {
+    workers: HashMap<String, FragStatsSnapshot>,
+}
+
+#[cfg(feature = "test")]
+impl FragStatsRegistry {
+    pub(crate) fn note(&mut self, worker: String, snapshot: FragStatsSnapshot) {
+        self.workers.insert(worker, snapshot);
+    }
+
+    pub(crate) fn totals(&self) -> (u64, u64, u64, u64, u64) {
+        let mut assemblies = 0;
+        let mut ready_mains = 0;
+        let mut ready_auxes = 0;
+        let mut decode_attempts = 0;
+        let mut expired = 0;
+        for snapshot in self.workers.values() {
+            assemblies += snapshot.assemblies;
+            ready_mains += snapshot.ready_mains;
+            ready_auxes += snapshot.ready_auxes;
+            decode_attempts += snapshot.decode_attempts;
+            expired += snapshot.expired;
+        }
+        (
+            assemblies,
+            ready_mains,
+            ready_auxes,
+            decode_attempts,
+            expired,
+        )
+    }
 }
 
 #[cfg(feature = "test")]
@@ -3839,14 +3877,20 @@ impl DistriWorker {
             ctx.system().get_helper::<SharedFragStats>("frag_stats")
             && let Ok(mut guard) = stats.lock()
         {
-            guard.assemblies = self.frag_assemblies.len() as u64;
-            guard.ready_mains = self.frag_ready_mains.len() as u64;
-            guard.ready_auxes = self.frag_ready_auxes.len() as u64;
-            guard.decode_attempts = self
-                .frag_decode_attempts
-                .load(std::sync::atomic::Ordering::SeqCst);
-            guard.expired =
-                self.frag_expired.load(std::sync::atomic::Ordering::SeqCst);
+            guard.note(
+                ctx.path().to_string(),
+                FragStatsSnapshot {
+                    assemblies: self.frag_assemblies.len() as u64,
+                    ready_mains: self.frag_ready_mains.len() as u64,
+                    ready_auxes: self.frag_ready_auxes.len() as u64,
+                    decode_attempts: self
+                        .frag_decode_attempts
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    expired: self
+                        .frag_expired
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                },
+            );
         }
     }
 

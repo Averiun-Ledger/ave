@@ -11313,10 +11313,11 @@ async fn hash_wit_first_copy_fixture() -> (
     ave_common::identity::DigestIdentifier,
     Vec<ave_core::model::event::Ledger>,
     ave_common::identity::PublicKey,
+    Vec<tempfile::TempDir>,
 ) {
     let w_keys = KeyPair::Ed25519(Ed25519Signer::generate().unwrap());
     let w_pubkey = w_keys.public_key();
-    let (nodes, _dirs) =
+    let (nodes, mut dirs) =
         create_nodes_and_connections(CreateNodesAndConnectionsConfig {
             bootstrap: vec![vec![]],
             addressable: vec![vec![0]],
@@ -11423,7 +11424,7 @@ async fn hash_wit_first_copy_fixture() -> (
     assert_eq!(full.len(), 2);
 
     let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let (node_w, _w_dirs) = create_node(CreateNodeConfig {
+    let (node_w, mut w_dirs) = create_node(CreateNodeConfig {
         node_type: NodeType::Bootstrap,
         listen_address: format!("/memory/{port}"),
         peers: vec![RoutingNode {
@@ -11449,14 +11450,23 @@ async fn hash_wit_first_copy_fixture() -> (
         .unwrap();
 
     let from_key = PublicKey::from_str(nodes[1].api.public_key()).unwrap();
-    (nodes, node_w, governance_id, subject_id, full, from_key)
+    dirs.append(&mut w_dirs);
+    (
+        nodes,
+        node_w,
+        governance_id,
+        subject_id,
+        full,
+        from_key,
+        dirs,
+    )
 }
 
 /// A modes lookup failure must reject the batch instead of
 /// persisting the over-clear fact: fail-closed on error.
 #[test(tokio::test)]
 async fn test_receipt_batch_modes_failure_drops_full() {
-    let (_nodes, node_w, _governance_id, subject_id, full, from_key) =
+    let (_nodes, node_w, _governance_id, subject_id, full, from_key, _dirs) =
         hash_wit_first_copy_fixture().await;
     let wit = node_w.api.clone();
 
@@ -11524,7 +11534,7 @@ async fn test_receipt_batch_modes_failure_drops_full() {
 /// an absence of evidence to keep clarity.
 #[test(tokio::test)]
 async fn test_receipt_batch_empty_modes_drops_full() {
-    let (_nodes, node_w, _governance_id, subject_id, full, from_key) =
+    let (_nodes, node_w, _governance_id, subject_id, full, from_key, _dirs) =
         hash_wit_first_copy_fixture().await;
     let wit = node_w.api.clone();
 
@@ -11588,7 +11598,7 @@ async fn test_receipt_batch_empty_modes_drops_full() {
 /// stored in the clear.
 #[test(tokio::test)]
 async fn test_receipt_push_modes_failure_drops_full() {
-    let (_nodes, node_w, _governance_id, subject_id, full, from_key) =
+    let (_nodes, node_w, _governance_id, subject_id, full, from_key, _dirs) =
         hash_wit_first_copy_fixture().await;
     let wit = node_w.api.clone();
 
@@ -11688,7 +11698,7 @@ async fn test_receipt_push_modes_failure_drops_full() {
 /// A pushed fact with an empty modes answer is dropped as well.
 #[test(tokio::test)]
 async fn test_receipt_push_empty_modes_drops_full() {
-    let (_nodes, node_w, _governance_id, subject_id, full, from_key) =
+    let (_nodes, node_w, _governance_id, subject_id, full, from_key, _dirs) =
         hash_wit_first_copy_fixture().await;
     let wit = node_w.api.clone();
 

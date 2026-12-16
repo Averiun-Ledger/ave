@@ -667,6 +667,13 @@ async fn test_governance_and_subject_copy_with_approve() {
     )
     .await
     .unwrap();
+    get_subject(node1, governance_id.clone(), Some(1), true)
+        .await
+        .unwrap();
+    node2.update_subject(governance_id.clone()).await.unwrap();
+    get_subject(node2, governance_id.clone(), Some(1), true)
+        .await
+        .unwrap();
 
     let (subject_id, ..) =
         create_subject(node2, governance_id.clone(), "Example", "", true)

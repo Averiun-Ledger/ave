@@ -8213,6 +8213,9 @@ async fn sink_get_events_reconstructs_events() {
     )
     .await
     .unwrap();
+    get_subject(&node.api, governance_id.clone(), Some(1), true)
+        .await
+        .unwrap();
 
     let (tracker_id, _) =
         create_subject(&node.api, governance_id.clone(), "Example", "", true)
@@ -12467,8 +12470,11 @@ async fn sink_reconcile_keeps_gov_version_windows() {
             conn.execute("DELETE FROM sn_register_states", []).unwrap();
         let events =
             conn.execute("DELETE FROM sn_register_events", []).unwrap();
+        let metadata = conn
+            .execute("DELETE FROM sn_register_metadata", [])
+            .unwrap();
         assert!(
-            states > 0 || events > 0,
+            states > 0 || events > 0 || metadata > 0,
             "SnRegister wipe must delete rows, else the test is vacuous"
         );
     }

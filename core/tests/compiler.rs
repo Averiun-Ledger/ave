@@ -816,7 +816,14 @@ async fn test_gov_compile_orphan_staging_survives_restart() {
     node_running(&node1.api).await.unwrap();
 
     // El staging huérfano sobrevive al reinicio: la request reanudada
-    // lo reutiliza o lo recompila.
+    // lo reutiliza o lo recompila (el sweep/recompilación de arranque es
+    // asíncrono, así que se sondea como en el resto del test).
+    for _ in 0..100 {
+        if !staging_dirs().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     assert_eq!(staging_dirs().len(), 1);
 
     // AveNode2 vuelve: el quórum de compile se cierra y commitea.
@@ -9939,13 +9946,26 @@ async fn test_staging_swept_after_post_compile_rejection() {
         &node1.api,
         governance_id.clone(),
         ApprovalStateRes::Rejected,
-        request_id,
+        request_id.clone(),
         true,
     )
     .await
     .unwrap();
-
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait_request_state_bounded(
+        &node1.api,
+        request_id,
+        100,
+        &|state| {
+            matches!(
+                state,
+                RequestState::Finish
+                    | RequestState::Abort { .. }
+                    | RequestState::Invalid { .. }
+            )
+        },
+        "terminal",
+    )
+    .await;
     assert!(
         !fs::read_dir(node1_contracts.path())
             .map(|entries| {
@@ -10050,11 +10070,14 @@ async fn test_staging_swept_after_post_compile_rejection() {
         &node1.api,
         governance_id.clone(),
         ApprovalStateRes::Accepted,
-        request_id,
+        request_id.clone(),
         true,
     )
     .await
     .unwrap();
+    wait_request_state(&node1.api, request_id, Some(RequestState::Finish))
+        .await
+        .unwrap();
 
     let state = get_subject(&node1.api, governance_id.clone(), None, true)
         .await
@@ -22609,17 +22632,23 @@ async fn test_compilation_stale_gov_owner_aborts() {
 
     // The anchor stops receiving distribution pushes: it stays at v1
     // forever, so the rebuilt owner can resync stale from it later.
-    anchor
-        .api
-        .test_install_fault(FaultRule {
-            direction: FaultDirection::Inbound,
-            message: FaultMessage::DistributionLastEventReq,
-            peer: None,
-            remaining: None,
-            action: FaultAction::Drop,
-        })
-        .await
-        .unwrap();
+    for message in [
+        FaultMessage::DistributionLastEventReq,
+        FaultMessage::DistributionLedgerFrag,
+        FaultMessage::DistributionLedgerRes,
+    ] {
+        anchor
+            .api
+            .test_install_fault(FaultRule {
+                direction: FaultDirection::Inbound,
+                message,
+                peer: None,
+                remaining: None,
+                action: FaultAction::Drop,
+            })
+            .await
+            .unwrap();
+    }
 
     // v2: schema add (owner + node3 build it).
     emit_fact(
