@@ -561,6 +561,42 @@ pub(crate) async fn add_mtls_identity(
 mod tests {
     use super::*;
 
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let content_length = String::from_utf8_lossy(&buf[..header_end])
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut remaining =
+            content_length.saturating_sub(buf.len() - header_end);
+        while remaining > 0 {
+            let limit = remaining.min(tmp.len());
+            let n = stream.read(&mut tmp[..limit]).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            remaining -= n;
+        }
+    }
+
     #[test]
     fn add_jitter_stays_within_symmetric_25_percent_range() {
         let base = 1_000_u64;
@@ -650,6 +686,7 @@ mod tests {
                     .accept()
                     .await
                     .expect("test listener should accept");
+                read_http_request(&mut stream).await;
                 let count = request_count_server.fetch_add(1, Ordering::SeqCst);
                 let response = if count < 2 {
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_owned()
@@ -707,6 +744,7 @@ mod tests {
                     .accept()
                     .await
                     .expect("test listener should accept");
+                read_http_request(&mut stream).await;
                 let count = request_count_server.fetch_add(1, Ordering::SeqCst);
                 let response = if count == 0 {
                     "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n".to_owned()
@@ -774,6 +812,7 @@ mod tests {
                     .accept()
                     .await
                     .expect("test listener should accept");
+                read_http_request(&mut stream).await;
                 request_count_server.fetch_add(1, Ordering::SeqCst);
                 let response = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n";
                 let _ = stream.write_all(response.as_bytes()).await;
@@ -1039,6 +1078,7 @@ mod tests {
                     .accept()
                     .await
                     .expect("test listener should accept");
+                read_http_request(&mut stream).await;
                 request_count_server.fetch_add(1, Ordering::SeqCst);
                 let release = Arc::clone(&release_server);
                 tokio::spawn(async move {
@@ -1090,7 +1130,7 @@ mod tests {
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
-        release.notify_waiters();
+        release.notify_one();
 
         for handle in handles {
             let token = handle

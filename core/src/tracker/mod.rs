@@ -1125,6 +1125,19 @@ impl Actor for Tracker {
             return Err(e);
         }
 
+        // A tracker loaded without creation metadata for an unknown
+        // subject is only a placeholder (lookup/lift on a missing
+        // subject): the fresh store just persisted an empty coverage-0
+        // baseline. Mark the prefix purged through an empty purge so a
+        // later real creation rebinds its own metadata instead of
+        // recovering this placeholder seed. Existing history keeps its
+        // baseline untouched; a real tracker always has a subject id.
+        if self.subject_metadata.subject_id.is_empty()
+            && get_last_event(ctx).await?.is_none()
+        {
+            purge_storage(ctx).await?;
+        }
+
         let Some(config): Option<crate::system::ConfigHelper> =
             ctx.system().get_helper("config")
         else {

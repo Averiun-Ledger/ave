@@ -1147,7 +1147,7 @@ impl Actor for Node {
             };
 
             let sink = register_actor.register_sink("internal", None)?;
-            sink.add("ext_db", ext_db.get_register());
+            sink.add("ext_db", ext_db.get_register())?;
 
             match ctx
                 .create_child(

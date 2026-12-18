@@ -22,7 +22,7 @@ use manager::{RequestManager, RequestManagerMessage};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use tracing::{Span, error, info_span, warn};
+use tracing::{Span, debug, error, info_span, warn};
 use types::ReqManInitMessage;
 
 use crate::approval::persist::{
@@ -47,7 +47,9 @@ use crate::model::common::{
 };
 use crate::node::{Node, NodeMessage, NodeResponse, SubjectData};
 use crate::request::manager::InitRequestManager;
-use crate::request::tracking::{RequestTracking, RequestTrackingMessage};
+use crate::request::tracking::{
+    RequestTracking, RequestTrackingMessage, RequestTrackingResponse,
+};
 use crate::system::ConfigHelper;
 
 pub mod error;
@@ -61,6 +63,11 @@ pub struct RequestData {
     pub request_id: DigestIdentifier,
     pub subject_id: DigestIdentifier,
 }
+
+/// Error text recorded for a request cancelled through
+/// `Api::manual_request_abort`, shared by active and queued requests.
+pub(crate) const MANUAL_ABORT_ERROR: &str =
+    "The user manually aborted the request";
 
 /// Maximum queued requests per subject: bounds the memory and disk a
 /// single authorized signer can force the handler to persist, while
@@ -1248,16 +1255,167 @@ impl RequestHandler {
         actor.ask_stop().await
     }
 
-    async fn manual_abort_request(
-        &self,
+    async fn request_is_terminal(
         ctx: &ActorContext<Self>,
+        request_id: &DigestIdentifier,
+    ) -> Option<bool> {
+        let path = ActorPath::from("/user/request/tracking");
+        let tracking = ctx
+            .system()
+            .get_actor::<RequestTracking>(&path)
+            .await
+            .ok()?;
+        match tracking
+            .ask(RequestTrackingMessage::SearchRequest(request_id.clone()))
+            .await
+            .ok()?
+        {
+            RequestTrackingResponse::Info(info) => Some(matches!(
+                info.state,
+                RequestState::Finish
+                    | RequestState::Abort { .. }
+                    | RequestState::Invalid { .. }
+            )),
+            RequestTrackingResponse::NotFound => Some(true),
+            _ => None,
+        }
+    }
+
+    async fn abort_queued_request(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
         subject_id: &DigestIdentifier,
     ) -> Result<(), ActorError> {
-        let actor = ctx
-            .get_child::<RequestManager>(&subject_id.to_string())
-            .await?;
+        let Some((_, request_id)) = self
+            .in_queue
+            .get(subject_id)
+            .and_then(|queue| queue.front())
+            .cloned()
+        else {
+            return Ok(());
+        };
 
-        actor.tell(RequestManagerMessage::ManualAbort).await
+        self.on_event(
+            RequestHandlerEvent::Invalid {
+                subject_id: subject_id.clone(),
+            },
+            ctx,
+        )
+        .await;
+
+        if let Err(error) = send_to_tracking(
+            ctx,
+            RequestTrackingMessage::UpdateState {
+                request_id: request_id.clone(),
+                state: RequestState::Abort {
+                    subject_id: subject_id.to_string(),
+                    error: MANUAL_ABORT_ERROR.to_owned(),
+                    who: self.our_key.to_string(),
+                    sn: None,
+                },
+            },
+        )
+        .await
+        {
+            error!(
+                msg_type = "AbortQueued",
+                subject_id = %subject_id,
+                request_id = %request_id,
+                error = %error,
+                "Failed to track queued request abort"
+            );
+            return Err(error);
+        }
+
+        if !self.handling.contains_key(subject_id) {
+            let child_exists = ctx
+                .get_child::<RequestManager>(&subject_id.to_string())
+                .await
+                .is_ok();
+            if child_exists {
+                Self::queued_event(ctx, subject_id).await?;
+            } else if self
+                .in_queue
+                .get(subject_id)
+                .is_some_and(|queue| !queue.is_empty())
+            {
+                self.promote_admitted_queue(
+                    ctx,
+                    subject_id,
+                    MAX_CHILD_CREATE_ATTEMPTS,
+                )
+                .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn manual_abort_request(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        subject_id: &DigestIdentifier,
+    ) -> Result<(), ActorError> {
+        let has_queued = self
+            .in_queue
+            .get(subject_id)
+            .is_some_and(|queue| !queue.is_empty());
+        let active_finished = if has_queued {
+            match self.handling.get(subject_id) {
+                None => true,
+                Some(active_id) => Self::request_is_terminal(ctx, active_id)
+                    .await
+                    .unwrap_or(false),
+            }
+        } else {
+            false
+        };
+
+        // Teardown of the previous request lags its FinishHandling
+        // bookkeeping. The new request sits admitted in the queue and
+        // there is no active request to abort; the subject-level abort
+        // applies to that queued front instead of being lost on the
+        // finishing manager.
+        if has_queued && active_finished {
+            return self.abort_queued_request(ctx, subject_id).await;
+        }
+
+        match ctx
+            .get_child::<RequestManager>(&subject_id.to_string())
+            .await
+        {
+            Ok(actor) => {
+                if let Err(error) =
+                    actor.tell(RequestManagerMessage::ManualAbort).await
+                {
+                    warn!(
+                        msg_type = "ManualAbort",
+                        subject_id = %subject_id,
+                        error = %error,
+                        "Failed to forward manual abort to request manager"
+                    );
+                    if has_queued && !self.handling.contains_key(subject_id) {
+                        return self
+                            .abort_queued_request(ctx, subject_id)
+                            .await;
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            }
+            Err(error)
+                if has_queued && !self.handling.contains_key(subject_id) =>
+            {
+                debug!(
+                    msg_type = "ManualAbort",
+                    subject_id = %subject_id,
+                    error = %error,
+                    "No live request manager; aborting queued request"
+                );
+                self.abort_queued_request(ctx, subject_id).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn purge_request_manager(
@@ -1343,6 +1501,11 @@ pub enum RequestHandlerMessage {
     },
     GetAllApprovals {
         state: Option<ApprovalState>,
+    },
+    /// A manager in its terminal state received a manual abort: the
+    /// subject-level abort belongs to the request waiting in the queue.
+    AbortQueued {
+        subject_id: DigestIdentifier,
     },
     PopQueue {
         subject_id: DigestIdentifier,
@@ -1483,7 +1646,7 @@ impl Actor for RequestHandler {
             };
 
             let sink = tracking.register_sink("internal", None)?;
-            sink.add("ext_db", ext_db.get_request_tracking());
+            sink.add("ext_db", ext_db.get_request_tracking())?;
         }
 
         let Some((hash, network)) = self.helpers.clone() else {
@@ -1738,6 +1901,29 @@ impl Handler<Self> for RequestHandler {
             ),
             RequestHandlerMessage::AbortRequest { subject_id } => {
                 self.manual_abort_request(ctx, &subject_id).await?;
+                Ok(RequestHandlerResponse::None)
+            }
+            RequestHandlerMessage::AbortQueued { subject_id } => {
+                if self
+                    .in_queue
+                    .get(&subject_id)
+                    .is_some_and(|queue| !queue.is_empty())
+                {
+                    self.abort_queued_request(ctx, &subject_id).await?;
+                } else if let Some(active_id) =
+                    self.handling.get(&subject_id).cloned()
+                    && !Self::request_is_terminal(ctx, &active_id)
+                        .await
+                        .unwrap_or(false)
+                    && let Ok(actor) = ctx
+                        .get_child::<RequestManager>(&subject_id.to_string())
+                        .await
+                {
+                    // The queued request was promoted before this notice
+                    // reached the handler: forward the still-pending abort
+                    // to the now-active manager.
+                    actor.tell(RequestManagerMessage::ManualAbort).await?;
+                }
                 Ok(RequestHandlerResponse::None)
             }
             RequestHandlerMessage::PurgeSubject { subject_id } => {

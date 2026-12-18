@@ -223,7 +223,7 @@ impl SubjectManager {
                     });
                 };
                 let sink = actor.register_sink("internal", None)?;
-                sink.add("ext_db", ext_db.get_sink_data());
+                sink.add("ext_db", ext_db.get_sink_data())?;
             }
         }
 
@@ -886,7 +886,7 @@ impl SubjectManager {
         };
 
         let sink = actor.register_sink("internal", None)?;
-        sink.add("ext_db", ext_db.get_sink_data());
+        sink.add("ext_db", ext_db.get_sink_data())?;
         Ok(())
     }
 
@@ -937,7 +937,7 @@ impl SubjectManager {
         };
 
         let sink = actor.register_sink("internal", None)?;
-        sink.add("ext_db", ext_db.get_sink_data());
+        sink.add("ext_db", ext_db.get_sink_data())?;
         Ok(())
     }
 

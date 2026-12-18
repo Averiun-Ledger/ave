@@ -1660,7 +1660,34 @@ async fn test_approval_owner_restart_mid_collection() {
     .await
     .unwrap();
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The owner is killed mid-collection, after Approver2's collection
+    // is registered locally so the manual vote can be cast while the
+    // requester is down. Sleeping a fixed second raced loaded suites:
+    // the owner could die before distributing the approval request.
+    wait_request_state(
+        &owner,
+        request_id.clone(),
+        Some(RequestState::Approval),
+    )
+    .await
+    .unwrap();
+    let mut pending = None;
+    for _ in 0..200 {
+        pending = nodes[4]
+            .api()
+            .get_approval(governance_id.clone(), Some(ApprovalState::Pending))
+            .await
+            .unwrap();
+        if pending.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        pending.is_some(),
+        "Approver2 collection never registered before owner kill"
+    );
+
     nodes[1].kill().await;
     tokio::time::sleep(Duration::from_secs(3)).await;
 

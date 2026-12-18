@@ -56,7 +56,9 @@ use crate::model::event::{
 use crate::node::SubjectData;
 use crate::request::error::RequestManagerError;
 use crate::request::tracking::RequestTrackingMessage;
-use crate::request::{RequestHandler, RequestHandlerMessage};
+use crate::request::{
+    MANUAL_ABORT_ERROR, RequestHandler, RequestHandlerMessage,
+};
 use crate::subject::Metadata;
 use crate::system::ConfigHelper;
 
@@ -3145,8 +3147,7 @@ impl Handler<Self> for RequestManager {
                         if let Err(e) = self
                             .abort_request(
                                 ctx,
-                                "The user manually aborted the request"
-                                    .to_owned(),
+                                MANUAL_ABORT_ERROR.to_owned(),
                                 None,
                                 (*self.our_key).clone(),
                             )
@@ -3159,6 +3160,36 @@ impl Handler<Self> for RequestManager {
                                 "Failed to abort request"
                             );
                             self.match_error(ctx, e).await;
+                        }
+                    }
+                    RequestManagerState::End => {
+                        // The previous request already finished: the
+                        // subject-level abort belongs to the next request
+                        // still admitted in the handler queue.
+                        match ctx.get_parent::<RequestHandler>().await {
+                            Ok(handler) => {
+                                if let Err(e) = handler
+                                    .tell(RequestHandlerMessage::AbortQueued {
+                                        subject_id: self.subject_id.clone(),
+                                    })
+                                    .await
+                                {
+                                    debug!(
+                                        msg_type = "ManualAbort",
+                                        subject_id = %self.subject_id,
+                                        error = %e,
+                                        "Failed to forward queued manual abort"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                debug!(
+                                    msg_type = "ManualAbort",
+                                    subject_id = %self.subject_id,
+                                    error = %e,
+                                    "Request handler unavailable for queued abort"
+                                );
+                            }
                         }
                     }
                     _ => {

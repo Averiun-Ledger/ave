@@ -35,11 +35,8 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.13.0"
 edition = "2024"
 authors = ["Averiun Ledger, SL <info@averiun.com>"]
-description = "Averiun Ledger library"
-readme = "README.md"
 homepage = "https://averiun.com"
 repository = "https://github.com/Averiun-Ledger/ave"
 license = "AGPL-3.0-only"
@@ -64,14 +61,13 @@ borsh = { version = "1.8.1", features = ["std", "derive", "rc"] }
 ed25519-dalek = { version = "3", features = ["alloc", "pkcs8"] }
 futures = "0.3.34"
 futures-timer = "3.0"
-prometheus-client = "0.25.1"
+prometheus-client = "0.26.0"
 getrandom = "0.4.3"
 ip_network = "0.4"
 bytes = { version = "1.12.1", features = ["serde"] }
 libp2p = { version = "0.57.1", default-features = false }
 libp2p-swarm-test = "0.7.0"
 memsecurity = { version = "4.0.0", features = ["encryption"] }
-metrics = "0.24.6"
 rand = "0.10.3"
 fastrand = "2"
 rmp-serde = "1.3"

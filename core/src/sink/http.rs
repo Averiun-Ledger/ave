@@ -1634,7 +1634,7 @@ ov1w4iaMiBWHRcL/ZZMytPQ=
     /// Starts a minimal HTTP OAuth2 token endpoint that returns a single JSON
     /// token response and then closes the connection.
     async fn start_oauth2_server(access_token: &str) -> String {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1656,6 +1656,38 @@ ov1w4iaMiBWHRcL/ZZMytPQ=
                 .accept()
                 .await
                 .expect("test listener should accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    break pos + 4;
+                }
+            };
+            let content_length = String::from_utf8_lossy(&buf[..header_end])
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut remaining =
+                content_length.saturating_sub(buf.len() - header_end);
+            while remaining > 0 {
+                let limit = remaining.min(tmp.len());
+                let n = stream.read(&mut tmp[..limit]).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                remaining -= n;
+            }
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.shutdown().await;
         });

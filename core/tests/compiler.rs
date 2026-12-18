@@ -311,6 +311,15 @@ async fn test_gov_compile_quorum_unmet_reboots_and_recovers() {
 // se puede abortar manualmente con limpieza: el manager para los hijos
 // de la fase, registra el abort y la gobernanza no avanza.
 async fn test_gov_compile_request_aborted_manually() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        test_gov_compile_request_aborted_manually_inner(),
+    )
+    .await
+    .expect("test_gov_compile_request_aborted_manually timed out");
+}
+
+async fn test_gov_compile_request_aborted_manually_inner() {
     let (nodes, _dirs) =
         create_nodes_and_connections(CreateNodesAndConnectionsConfig {
             bootstrap: vec![vec![]],
@@ -409,18 +418,14 @@ async fn test_gov_compile_request_aborted_manually() {
         .await
         .unwrap();
 
-    wait_request_state(
+    wait_request_state_bounded(
         node1,
         request_id.clone(),
-        Some(RequestState::Abort {
-            subject_id: String::default(),
-            who: String::default(),
-            sn: None,
-            error: String::default(),
-        }),
+        100,
+        &|state| matches!(state, RequestState::Abort { .. }),
+        "Abort",
     )
-    .await
-    .unwrap();
+    .await;
 
     let aborts = get_abort_request(node1, governance_id.clone(), request_id)
         .await
@@ -1007,18 +1012,14 @@ async fn test_gov_compile_staging_swept_on_approval_abort() {
         .await
         .unwrap();
 
-    wait_request_state(
+    wait_request_state_bounded(
         &node1.api,
         request_id,
-        Some(RequestState::Abort {
-            subject_id: String::default(),
-            who: String::default(),
-            sn: None,
-            error: String::default(),
-        }),
+        100,
+        &|state| matches!(state, RequestState::Abort { .. }),
+        "Abort",
     )
-    .await
-    .unwrap();
+    .await;
 
     assert!(staging_dirs().is_empty());
 
@@ -2415,18 +2416,14 @@ async fn test_gov_compile_abort_sweeps_every_staging() {
         .await
         .unwrap();
 
-    wait_request_state(
+    wait_request_state_bounded(
         &node1.api,
         request_id,
-        Some(RequestState::Abort {
-            subject_id: String::default(),
-            who: String::default(),
-            sn: None,
-            error: String::default(),
-        }),
+        100,
+        &|state| matches!(state, RequestState::Abort { .. }),
+        "Abort",
     )
-    .await
-    .unwrap();
+    .await;
 
     assert!(staging_dirs().is_empty());
 

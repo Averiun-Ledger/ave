@@ -153,7 +153,7 @@ impl NetworkMetrics {
             self.retry_queue_len.clone(),
         );
         registry.register(
-            "network_retry_scheduled_total",
+            "network_retry_scheduled",
             "Total scheduled connection retries, labeled by kind.",
             self.retry_scheduled_total.clone(),
         );

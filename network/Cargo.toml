@@ -18,7 +18,6 @@ bs58 = { workspace = true }
 futures = { workspace = true }
 futures-timer = { workspace = true }
 ave-common = { workspace = true }
-ip_network = { workspace = true }
 libp2p = { workspace = true, default-features = false, features = [
 	"identify",
 	"kad",
@@ -32,7 +31,7 @@ libp2p = { workspace = true, default-features = false, features = [
 	"cbor",
 	"memory-connection-limits"
 ] }
-metrics = { workspace = true }
+ip_network = { workspace = true }
 prometheus-client = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
