@@ -513,6 +513,32 @@ impl CompileWorker {
             ));
         };
 
+        // Malformed contract payloads are deterministic request aborts:
+        // check before any toolchain probe or build work so an invalid
+        // base64 contract cannot stall behind compiler capacity.
+        if let Ok(targets) = resolve_compile_targets(
+            &fact_request.payload,
+            &self.schemas,
+            &self.committed_pin,
+        ) {
+            for (schema_id, target) in &targets {
+                if !target.contract_changed {
+                    continue;
+                }
+                if let Err(error) =
+                    pipeline::validate_contract_source(&target.source)
+                {
+                    let error: CompilerError = error.into();
+                    if matches!(error, CompilerError::Base64DecodeFailed { .. })
+                    {
+                        return Ok(CompilationRes::Abort(format!(
+                            "{schema_id}: {error}"
+                        )));
+                    }
+                }
+            }
+        }
+
         // The request carries its effective build pin: without a local
         // toolchain for it this compiler stands down (same outcome as
         // `Unavailable`, attributed to the pin for logs and metrics).

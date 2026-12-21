@@ -1,10 +1,10 @@
 mod common;
 
-use ave_common::bridge::request::ApprovalStateRes;
+use ave_common::bridge::request::{ApprovalState, ApprovalStateRes};
 use ave_common::identity::keys::Ed25519Signer;
-use ave_common::identity::{KeyPair, PublicKey};
+use ave_common::identity::{DigestIdentifier, KeyPair, PublicKey};
 use ave_common::response::RequestState;
-use ave_core::auth::AuthWitness;
+use ave_core::{Api, auth::AuthWitness};
 use common::{
     EXAMPLE_CONTRACT, create_and_authorize_governance,
     create_nodes_and_connections, create_subject, emit_confirm, emit_fact,
@@ -14,13 +14,55 @@ use common::{
 use ave_network::{NodeType, RoutingNode};
 use futures::future::join_all;
 use serde_json::json;
-use std::{str::FromStr, sync::atomic::Ordering};
+use std::{str::FromStr, sync::atomic::Ordering, time::Duration};
 use test_log::test;
 
 use crate::common::{
     CreateNodeConfig, CreateNodesAndConnectionsConfig, PORT_COUNTER,
     create_node, emit_approve, emit_eol, node_running, wait_request_state,
 };
+
+/// Polls until `node` has a stored approval collection for the exact
+/// request id, optionally in the given state. Bounded with diagnostics:
+/// tests that observe a pending vote before killing/restarting a node
+/// must not rely on a fixed settle sleep.
+async fn wait_approval_request_registered(
+    node: &Api,
+    governance_id: DigestIdentifier,
+    request_id: DigestIdentifier,
+    state: Option<ApprovalState>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let started = tokio::time::Instant::now();
+    let wanted = request_id.to_string();
+    loop {
+        let last_seen = match node
+            .get_approval(governance_id.clone(), None)
+            .await
+        {
+            Ok(Some(stored))
+                if stored.request_id == wanted
+                    && state.as_ref().is_none_or(|s| &stored.state == s) =>
+            {
+                return Ok(());
+            }
+            Ok(Some(other)) => format!(
+                "request {} in state {:?}",
+                other.request_id, other.state
+            ),
+            Ok(None) => "<none>".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        if started.elapsed() >= Duration::from_secs(30) {
+            return Err(format!(
+                "approval collection for request {request_id} not registered on {} in time; last seen: {last_seen}",
+                node.public_key()
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[test(tokio::test)]
 // todos los eventos de una gobernanza
 async fn gov_life() {
@@ -89,9 +131,24 @@ async fn gov_life() {
         },
     });
 
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
+    wait_request_state(
+        &owner,
+        request_id.clone(),
+        Some(RequestState::Approval),
+    )
+    .await
+    .unwrap();
+    wait_approval_request_registered(
+        &owner,
+        governance_id.clone(),
+        request_id.clone(),
+        Some(ApprovalState::Pending),
+    )
+    .await
+    .unwrap();
 
     node_new_owner.token.cancel();
     join_all(node_new_owner.handler.iter_mut()).await;
@@ -145,9 +202,24 @@ async fn gov_life() {
         ]
     }});
 
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
+    wait_request_state(
+        &owner,
+        request_id.clone(),
+        Some(RequestState::Approval),
+    )
+    .await
+    .unwrap();
+    wait_approval_request_registered(
+        &bootstrap,
+        governance_id.clone(),
+        request_id.clone(),
+        Some(ApprovalState::Pending),
+    )
+    .await
+    .unwrap();
 
     node_new_owner.token.cancel();
     join_all(node_new_owner.handler.iter_mut()).await;
@@ -517,9 +589,24 @@ async fn gov_life() {
         ]
     }});
 
-    let request_id = emit_fact(&bootstrap, governance_id.clone(), json, true)
+    let request_id = emit_fact(&bootstrap, governance_id.clone(), json, false)
         .await
         .unwrap();
+    wait_request_state(
+        &bootstrap,
+        request_id.clone(),
+        Some(RequestState::Approval),
+    )
+    .await
+    .unwrap();
+    wait_approval_request_registered(
+        &bootstrap,
+        governance_id.clone(),
+        request_id.clone(),
+        Some(ApprovalState::Pending),
+    )
+    .await
+    .unwrap();
 
     node_bootstrap.token.cancel();
     join_all(node_bootstrap.handler.iter_mut()).await;

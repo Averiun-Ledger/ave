@@ -382,32 +382,36 @@ impl GrpcTestSink {
     /// Wait until the server holds `expected` open streams, polling
     /// like the rest of the test helpers (no fixed sleeps).
     pub async fn wait_for_active_streams(&self, expected: usize) {
-        for _ in 0..100 {
+        let started = tokio::time::Instant::now();
+        loop {
             if self.active_streams() >= expected {
                 return;
             }
+            assert!(
+                started.elapsed() < tokio::time::Duration::from_secs(30),
+                "grpc test sink holds {} open streams, expected at least {}",
+                self.active_streams(),
+                expected
+            );
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         }
-        panic!(
-            "grpc test sink holds {} open streams, expected at least {}",
-            self.active_streams(),
-            expected
-        );
     }
 
     /// Wait until the server holds no open streams, polling like the
     /// rest of the test helpers (no fixed sleeps).
     pub async fn wait_for_no_active_streams(&self) {
-        for _ in 0..100 {
+        let started = tokio::time::Instant::now();
+        loop {
             if self.active_streams() == 0 {
                 return;
             }
+            assert!(
+                started.elapsed() < tokio::time::Duration::from_secs(30),
+                "grpc test sink still holds {} open streams",
+                self.active_streams()
+            );
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         }
-        panic!(
-            "grpc test sink still holds {} open streams",
-            self.active_streams()
-        );
     }
 
     /// Recorded `Deliver` RPCs, in arrival order.
@@ -436,49 +440,55 @@ impl GrpcTestSink {
     /// Wait until the server has recorded `expected` `Test` RPCs, polling
     /// like the rest of the test helpers (no fixed sleeps).
     pub async fn wait_for_tests(&self, expected: usize) {
-        for _ in 0..100 {
+        let started = tokio::time::Instant::now();
+        loop {
             if self.tests().len() >= expected {
                 return;
             }
+            assert!(
+                started.elapsed() < tokio::time::Duration::from_secs(60),
+                "grpc test sink did not receive {} test RPCs; received {}",
+                expected,
+                self.tests().len()
+            );
             tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
         }
-        panic!(
-            "grpc test sink did not receive {} test RPCs; received {}",
-            expected,
-            self.tests().len()
-        );
     }
 
     /// Wait until the server has recorded `expected` deliveries, polling
     /// like the rest of the test helpers (no fixed sleeps).
     pub async fn wait_for_deliveries(&self, expected: usize) {
-        for _ in 0..100 {
+        let started = tokio::time::Instant::now();
+        loop {
             if self.deliveries().len() >= expected {
                 return;
             }
+            assert!(
+                started.elapsed() < tokio::time::Duration::from_secs(60),
+                "grpc test sink did not receive {} deliveries; received {}",
+                expected,
+                self.deliveries().len()
+            );
             tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
         }
-        panic!(
-            "grpc test sink did not receive {} deliveries; received {}",
-            expected,
-            self.deliveries().len()
-        );
     }
 
     /// Wait until the server has accepted `expected` deliveries, polling
     /// like the rest of the test helpers (no fixed sleeps).
     pub async fn wait_for_accepted(&self, expected: usize) {
-        for _ in 0..100 {
+        let started = tokio::time::Instant::now();
+        loop {
             if self.accepted_deliveries().len() >= expected {
                 return;
             }
+            assert!(
+                started.elapsed() < tokio::time::Duration::from_secs(60),
+                "grpc test sink did not accept {} deliveries; accepted {}",
+                expected,
+                self.accepted_deliveries().len()
+            );
             tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
         }
-        panic!(
-            "grpc test sink did not accept {} deliveries; accepted {}",
-            expected,
-            self.accepted_deliveries().len()
-        );
     }
 }
 

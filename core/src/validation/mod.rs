@@ -981,7 +981,7 @@ pub mod tests {
             match db.get_subject_state(&subject_id.to_string()).await {
                 Ok(state) if state.sn >= expected_sn => return state,
                 Ok(_) | Err(_)
-                    if started.elapsed() < Duration::from_secs(5) =>
+                    if started.elapsed() < Duration::from_secs(30) =>
                 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -1010,7 +1010,7 @@ pub mod tests {
         loop {
             match db.get_event_sn(&subject_id.to_string(), sn).await {
                 Ok(event) => return event,
-                Err(_) if started.elapsed() < Duration::from_secs(5) => {
+                Err(_) if started.elapsed() < Duration::from_secs(30) => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(error) => {

@@ -861,7 +861,7 @@ pub mod tests {
             match db.get_subject_state(&subject_id.to_string()).await {
                 Ok(state) if state.sn >= expected_sn => return state,
                 Ok(_) | Err(_)
-                    if started.elapsed() < Duration::from_secs(5) =>
+                    if started.elapsed() < Duration::from_secs(30) =>
                 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -890,7 +890,7 @@ pub mod tests {
         loop {
             match db.get_event_sn(&subject_id.to_string(), sn).await {
                 Ok(event) => return event,
-                Err(_) if started.elapsed() < Duration::from_secs(5) => {
+                Err(_) if started.elapsed() < Duration::from_secs(30) => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(error) => {
@@ -943,21 +943,33 @@ pub mod tests {
         tracking_actor: &ActorRef<RequestTracking>,
         request_id: DigestIdentifier,
     ) {
+        let started = tokio::time::Instant::now();
+        let mut last_state = None;
+        let mut last_error: Option<String> = None;
         loop {
-            if let Ok(RequestTrackingResponse::Info(state)) = tracking_actor
+            match tracking_actor
                 .ask(RequestTrackingMessage::SearchRequest(request_id.clone()))
                 .await
             {
-                match state.state {
-                    RequestState::Approval
-                    | RequestState::Abort { .. }
-                    | RequestState::Invalid { .. }
-                    | RequestState::Finish => break,
-                    _ => {}
+                Ok(RequestTrackingResponse::Info(state)) => {
+                    last_state = Some(state.state.clone());
+                    match state.state {
+                        RequestState::Approval
+                        | RequestState::Abort { .. }
+                        | RequestState::Invalid { .. }
+                        | RequestState::Finish => break,
+                        _ => {}
+                    }
                 }
-            } else {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            };
+                Ok(other) => last_error = Some(format!("{other:?}")),
+                Err(error) => last_error = Some(error.to_string()),
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(180),
+                "timeout waiting for request {request_id}; last state: {last_state:?}; last error: {}",
+                last_error.as_deref().unwrap_or("<none>")
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
 
@@ -966,24 +978,33 @@ pub mod tests {
         tracking_actor: &ActorRef<RequestTracking>,
         request_id: DigestIdentifier,
     ) {
+        let started = tokio::time::Instant::now();
+        let mut last_state = None;
+        let mut last_error: Option<String> = None;
         loop {
-            let terminal = matches!(
-                tracking_actor
-                    .ask(RequestTrackingMessage::SearchRequest(
-                        request_id.clone()
-                    ))
-                    .await,
-                Ok(RequestTrackingResponse::Info(state))
+            match tracking_actor
+                .ask(RequestTrackingMessage::SearchRequest(request_id.clone()))
+                .await
+            {
+                Ok(RequestTrackingResponse::Info(state)) => {
+                    last_state = Some(state.state.clone());
                     if matches!(
                         state.state,
                         RequestState::Abort { .. }
                             | RequestState::Invalid { .. }
                             | RequestState::Finish
-                    )
-            );
-            if terminal {
-                break;
+                    ) {
+                        break;
+                    }
+                }
+                Ok(other) => last_error = Some(format!("{other:?}")),
+                Err(error) => last_error = Some(error.to_string()),
             }
+            assert!(
+                started.elapsed() < Duration::from_secs(180),
+                "timeout waiting for terminal request {request_id}; last state: {last_state:?}; last error: {}",
+                last_error.as_deref().unwrap_or("<none>")
+            );
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
@@ -1008,7 +1029,7 @@ pub mod tests {
             {
                 return;
             }
-            if started.elapsed() >= Duration::from_secs(10) {
+            if started.elapsed() >= Duration::from_secs(30) {
                 panic!(
                     "approval request not registered as pending in time for {}",
                     subject_id
@@ -1025,6 +1046,11 @@ pub mod tests {
         request_actor: &ActorRef<RequestHandler>,
         subject_id: &DigestIdentifier,
     ) {
+        // Tracking reports Approval before the collecting validator has
+        // necessarily registered the pending collection on this node:
+        // wait for that registration instead of racing a single query.
+        wait_pending_approval(request_actor, subject_id).await;
+
         let RequestHandlerResponse::Approval(Some(stored)) = request_actor
             .ask(RequestHandlerMessage::GetApproval {
                 subject_id: subject_id.clone(),

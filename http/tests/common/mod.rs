@@ -1132,9 +1132,19 @@ pub async fn make_request(
         req = req.json(&b);
     }
 
-    let resp = req.send().await.expect("Failed to send request");
+    let resp =
+        tokio::time::timeout(std::time::Duration::from_secs(60), req.send())
+            .await
+            .unwrap_or_else(|_| panic!("HTTP {method} {url} timed out"))
+            .expect("Failed to send request");
     let status = resp.status();
-    let text = resp.text().await.expect("Failed to read response");
+    let text =
+        tokio::time::timeout(std::time::Duration::from_secs(60), resp.text())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("HTTP {method} {url} response body timed out")
+            })
+            .expect("Failed to read response");
     let json: Value = serde_json::from_str(&text).unwrap_or(json!({}));
 
     (status, json)
@@ -1483,7 +1493,8 @@ pub async fn wait_request_finish(
     api_key: Option<&str>,
     request_id: &str,
 ) {
-    for _ in 0..60 {
+    let started = std::time::Instant::now();
+    loop {
         let (status, body) = make_request(
             client,
             &server.url(&format!("/requests/{request_id}")),
@@ -1499,8 +1510,11 @@ pub async fn wait_request_finish(
             // already poll for it (get_subject, wait_for_sink_blocked…).
             return;
         }
+        let last = body["state"].clone();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(90),
+            "request {request_id} did not finish in time; last state: {last}"
+        );
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     }
-
-    panic!("request {request_id} did not finish in time");
 }

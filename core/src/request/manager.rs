@@ -3239,16 +3239,12 @@ impl Handler<Self> for RequestManager {
                 )
                 .await;
 
-                if let Err(e) = self.match_command(ctx).await {
-                    error!(
-                        msg_type = "FirstRun",
-                        request_id = %self.id,
-                        error = %e,
-                        "Failed to execute initial command"
-                    );
-                    self.match_error(ctx, e).await;
-                    return Ok(());
-                };
+                // Intake is acknowledged now that the checkpoint is
+                // durable. The handler records Handling and then sends
+                // `Run`: starting the phase from inside FirstRun would
+                // let its tracking updates overtake the handler's own
+                // Handling update and leave the cache stuck on Handling
+                // while the phase already advanced.
             }
             RequestManagerMessage::Run { request_id } => {
                 // Boot resume found no persisted checkpoints: the

@@ -449,6 +449,7 @@ impl TestSink {
 
     /// Wait until `count` events have been received.
     pub async fn wait_for_count(&self, count: usize, timeout: bool) {
+        let started = tokio::time::Instant::now();
         let mut attempts = 0;
         loop {
             let (current, sns) = {
@@ -460,7 +461,9 @@ impl TestSink {
             if current >= count {
                 return;
             }
-            if timeout && attempts > 100 {
+            if (timeout && attempts > 100)
+                || started.elapsed() >= Duration::from_secs(120)
+            {
                 panic!(
                     "test sink did not receive {} events; received {} (sns: {:?})",
                     count, current, sns
@@ -473,6 +476,7 @@ impl TestSink {
 
     /// Wait until `count` full (non-lightweight) events have been received.
     pub async fn wait_for_full_count(&self, count: usize, timeout: bool) {
+        let started = tokio::time::Instant::now();
         let mut attempts = 0;
         loop {
             let current = self
@@ -486,7 +490,9 @@ impl TestSink {
             if current >= count {
                 return;
             }
-            if timeout && attempts > 100 {
+            if (timeout && attempts > 100)
+                || started.elapsed() >= Duration::from_secs(120)
+            {
                 panic!(
                     "test sink did not receive {} full events; received {}",
                     count, current
@@ -509,6 +515,7 @@ impl TestSink {
         timeout: bool,
     ) {
         use std::collections::HashSet;
+        let started = tokio::time::Instant::now();
         let mut attempts = 0;
         loop {
             let state = self.state.lock().await;
@@ -523,7 +530,9 @@ impl TestSink {
             if current >= count {
                 return;
             }
-            if timeout && attempts > 100 {
+            if (timeout && attempts > 100)
+                || started.elapsed() >= Duration::from_secs(120)
+            {
                 panic!(
                     "test sink did not receive {} distinct SNs for {}; received {}",
                     count, subject_id, current
@@ -538,13 +547,16 @@ impl TestSink {
     /// failed delivery attempts (they are recorded before the response mode
     /// is applied).
     pub async fn wait_for_raw_count(&self, count: usize, timeout: bool) {
+        let started = tokio::time::Instant::now();
         let mut attempts = 0;
         loop {
             let current = self.state.lock().await.raw_bodies.len();
             if current >= count {
                 return;
             }
-            if timeout && attempts > 100 {
+            if (timeout && attempts > 100)
+                || started.elapsed() >= Duration::from_secs(120)
+            {
                 panic!(
                     "test sink did not receive {} raw deliveries; received {}",
                     count, current

@@ -196,7 +196,9 @@ pub enum SinkManagerMessage {
 
 impl Message for SinkManagerMessage {
     fn is_critical(&self) -> bool {
-        matches!(self, Self::PurgeStorage)
+        // Cursor updates arrive from workers draining during shutdown;
+        // dropping them would re-deliver the last event on restart.
+        matches!(self, Self::PurgeStorage | Self::UpdateProgress { .. })
     }
 }
 
@@ -464,6 +466,10 @@ pub struct SinkManager {
     /// subjects left.
     #[serde(skip)]
     last_errors: Arc<HashMap<String, String>>, // sink_name -> last error message
+    /// Set while the manager drains its workers during shutdown so late
+    /// progress reports update cursors without launching new work.
+    #[serde(skip)]
+    shutting_down: bool,
 }
 
 impl std::fmt::Debug for SinkManager {
@@ -550,6 +556,7 @@ impl BorshDeserialize for SinkManager {
             pending_catch_ups: Arc::new(HashMap::new()),
             last_notified: Arc::new(HashMap::new()),
             last_errors: Arc::new(HashMap::new()),
+            shutting_down: false,
         })
     }
 }
@@ -595,6 +602,7 @@ impl PersistentActor for SinkManager {
             pending_catch_ups: Arc::default(),
             last_notified: Arc::default(),
             last_errors: Arc::default(),
+            shutting_down: false,
         }
     }
 
@@ -704,6 +712,7 @@ impl PersistentActor for SinkManager {
             pending_catch_ups: Arc::clone(&self.pending_catch_ups),
             last_notified: Arc::clone(&self.last_notified),
             last_errors: Arc::clone(&self.last_errors),
+            shutting_down: self.shutting_down,
         })
     }
 
@@ -761,10 +770,49 @@ impl Actor for SinkManager {
         crate::sink::SINK_SHUTDOWN_GRACE
     }
 
+    async fn pre_stop(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), ActorError> {
+        // Stop workers before this manager closes its mailbox: workers
+        // drain their subject children and forward any completed cursor
+        // updates here while the receiver is still open. The runner's
+        // critical drain below then persists them before termination.
+        self.shutting_down = true;
+        let mut set = tokio::task::JoinSet::new();
+        for sink in self.sink_servers.keys().cloned().collect::<Vec<_>>() {
+            let child_name = format!("worker_{}", sink);
+            if let Ok(worker) = ctx.get_child::<SinkWorker>(&child_name).await {
+                set.spawn(async move { worker.ask_stop().await });
+            }
+        }
+        while let Some(result) = set.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!(
+                        msg_type = "StopSinkWorker",
+                        error = %e,
+                        "Failed to stop sink worker during manager shutdown"
+                    );
+                }
+                Err(e) => {
+                    error!(
+                        msg_type = "StopSinkWorker",
+                        error = %e,
+                        "Sink worker stop task failed"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn pre_start(
         &mut self,
         ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
+        self.shutting_down = false;
         let params =
             self.store_params
                 .take()
@@ -2082,6 +2130,11 @@ impl SinkManager {
                     // emitted while a delivery was in flight are recovered in
                     // order without duplicating the SN that was in flight.
                     self.reset_last_notified_for_subject(&sink, &subject_id);
+                    if self.shutting_down {
+                        // Shutdown drain: persist the cursor above, never
+                        // create a new worker just to continue catch-up.
+                        return Ok(());
+                    }
                     if let Err(e) = self
                         .handle_request_catch_up(
                             sink.clone(),
@@ -3042,6 +3095,7 @@ mod tests {
             pending_catch_ups: Arc::default(),
             last_notified: Arc::default(),
             last_errors: Arc::default(),
+            shutting_down: false,
         }
     }
 

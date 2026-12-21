@@ -110,7 +110,7 @@ async fn wait_network_running(
 ) {
     let mut last_status = StatusCode::INTERNAL_SERVER_ERROR;
     let mut last_body = Value::Null;
-    for _ in 0..30 {
+    for _ in 0..150 {
         let (status, body) = make_request(
             client,
             &server.url("/network-state"),
@@ -140,7 +140,7 @@ async fn accept_approval(
     server: &TestServer,
     subject_id: &str,
 ) {
-    for _ in 0..120 {
+    for _ in 0..240 {
         let (status, body) = make_request(
             client,
             &server.url(&format!("/approvals/{subject_id}")),

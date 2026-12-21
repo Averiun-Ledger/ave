@@ -697,9 +697,23 @@ async fn grpc_transport_warm_up_opens_stream_eagerly() {
 /// with no reconnect.
 #[test(tokio::test)]
 async fn grpc_stream_terminal_status_is_classified() {
+    let mut registry = prometheus_client::registry::Registry::default();
+    ave_core::metrics::register(&mut registry);
+    let encode = |registry: &prometheus_client::registry::Registry| {
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, registry).unwrap();
+        text
+    };
+
     let sink = GrpcTestSink::start().await;
+    let sink_name = "test-terminal-status";
     let transport = Arc::new(
-        build_transport(&sink.endpoint(), grpc_config(&sink.endpoint())).await,
+        build_transport_named(
+            sink_name,
+            &sink.endpoint(),
+            grpc_config(&sink.endpoint()),
+        )
+        .await,
     );
 
     transport.warm_up().await.unwrap();
@@ -715,7 +729,21 @@ async fn grpc_stream_terminal_status_is_classified() {
                 .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Wait until the delivery has acquired its slot and queued on the
+    // stream before cutting it: cutting earlier races stream creation.
+    let gauge_one =
+        format!("core_sink_grpc_in_flight_batches{{sink=\"{sink_name}\"}} 1");
+    let started = tokio::time::Instant::now();
+    loop {
+        if encode(&registry).contains(&gauge_one) {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "in-flight gauge never reached 1"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     sink.cut_streams_with(Code::InvalidArgument);
 
     let result = pending.await.unwrap();

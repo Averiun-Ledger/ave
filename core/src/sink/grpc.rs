@@ -466,7 +466,6 @@ impl GrpcTransport {
             }
         };
         let handle = self.stream_handle().await?;
-        self.observe_in_flight();
 
         let (ack_tx, ack_rx) = oneshot::channel();
         handle
@@ -525,7 +524,13 @@ impl GrpcTransport {
                     retry_after_ms: None,
                 }));
             }
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                // Publish the in-flight count only after the request was
+                // actually queued on the stream: tests observing the gauge
+                // can safely cut the stream knowing this attempt is
+                // registered in the pending map.
+                self.observe_in_flight();
+            }
         }
 
         let result = timed_sink_request(&self.sink_name, || async {

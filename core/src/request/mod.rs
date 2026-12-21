@@ -913,6 +913,14 @@ impl RequestHandler {
                 )
                 .await?;
 
+                // Start the phase only after Handling is tracked, so a
+                // fast phase update can never be overwritten by Handling.
+                actor
+                    .tell(RequestManagerMessage::Run {
+                        request_id: request_id.clone(),
+                    })
+                    .await?;
+
                 Ok(())
             }
             Err(ActorError::Exists { .. }) => {
@@ -1098,7 +1106,15 @@ impl RequestHandler {
                 state: RequestState::Handling,
             },
         )
-        .await
+        .await?;
+
+        // Start the resumed phase only after Handling is tracked, so a
+        // fast phase update can never be overwritten by Handling.
+        actor
+            .tell(RequestManagerMessage::Run {
+                request_id: request_id.clone(),
+            })
+            .await
     }
 
     // Drives an admitted-but-idle queue: the front is already

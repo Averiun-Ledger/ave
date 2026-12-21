@@ -1707,7 +1707,7 @@ async fn wait_for_sink_blocked(
     server: &TestServer,
     name: &str,
 ) {
-    for _ in 0..40 {
+    for _ in 0..200 {
         let (status, body) = make_request(
             client,
             &server.url(&format!("/sinks/{}", name)),
@@ -1734,7 +1734,7 @@ async fn wait_for_sink_visible(
     server: &TestServer,
     name: &str,
 ) {
-    for _ in 0..40 {
+    for _ in 0..200 {
         let (status, _body) = make_request(
             client,
             &server.url(&format!("/sinks/{}", name)),

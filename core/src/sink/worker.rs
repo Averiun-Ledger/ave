@@ -101,7 +101,18 @@ pub enum SinkWorkerMessage {
     },
 }
 
-impl Message for SinkWorkerMessage {}
+impl Message for SinkWorkerMessage {
+    /// Progress and completion reports carry cursor advances that must
+    /// survive a graceful shutdown: the subject worker finishes an
+    /// in-flight delivery while the parent is draining, and the report
+    /// must still reach the manager and be persisted.
+    fn is_critical(&self) -> bool {
+        matches!(
+            self,
+            Self::DeliveryResult { .. } | Self::CatchUpProgress { .. }
+        )
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SinkWorkerResponse {
@@ -323,6 +334,9 @@ pub struct SinkWorker {
     /// `true` when this worker handles governance events (parent is under Node),
     /// `false` when it handles tracker events (parent is under Governance).
     is_governance: bool,
+    /// Set while the worker drains its subject children on shutdown so
+    /// late progress reports do not reschedule child timers.
+    shutting_down: bool,
 }
 
 impl std::fmt::Debug for SinkWorker {
@@ -379,10 +393,54 @@ impl Actor for SinkWorker {
         crate::sink::SINK_SHUTDOWN_GRACE
     }
 
+    async fn pre_stop(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), ActorError> {
+        // Drain every subject worker before the runner closes this
+        // mailbox: in-flight deliveries finish and their DeliveryResult
+        // reports land here, then the runner's critical-message drain
+        // forwards them to the manager and advances the cursor.
+        self.shutting_down = true;
+        self.pending_child_shutdowns.clear();
+        let children: Vec<_> = self
+            .active_subject_workers
+            .drain()
+            .map(|(_, worker)| worker)
+            .collect();
+        let mut set = tokio::task::JoinSet::new();
+        for child in children {
+            set.spawn(async move { child.ask_stop().await });
+        }
+        while let Some(result) = set.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!(
+                        msg_type = "StopSubjectWorker",
+                        sink = %self.sink_name,
+                        error = %e,
+                        "Failed to stop subject worker during sink shutdown"
+                    );
+                }
+                Err(e) => {
+                    error!(
+                        msg_type = "StopSubjectWorker",
+                        sink = %self.sink_name,
+                        error = %e,
+                        "Subject worker stop task failed"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn pre_start(
         &mut self,
         ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
+        self.shutting_down = false;
         // Transport startup logic (HTTP: eager OAuth2 token fetch).
         // Best-effort in background: awaiting it here blocks the whole
         // node boot on an unreachable broker (the node creation ask
@@ -1254,6 +1312,9 @@ impl SinkWorker {
         ctx: &ActorContext<Self>,
         subject_id: String,
     ) {
+        if self.shutting_down {
+            return;
+        }
         let timeout_ms = self.server.sink_subject_worker_idle_timeout_ms;
         self.next_child_shutdown_generation += 1;
         let generation = self.next_child_shutdown_generation;
@@ -1496,6 +1557,7 @@ impl SinkWorker {
             next_child_shutdown_generation: 0,
             pending_catch_ups: PendingCatchUps::default(),
             is_governance,
+            shutting_down: false,
         })
     }
 

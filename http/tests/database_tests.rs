@@ -516,19 +516,20 @@ async fn test_api_key_expiration() {
             .is_ok()
     );
 
-    // Wait for expiration
-
-    std::thread::sleep(std::time::Duration::from_secs(2));
-
+    // Poll until expiry instead of assuming a fixed sleep is enough.
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let result =
             db.authenticate_api_key_request(&api_key, None, "/peer-id");
-
         if matches!(result, Err(DatabaseError::PermissionDenied(_))) {
             break;
-        } else {
-            std::thread::sleep(std::time::Duration::from_secs(1));
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "api key did not expire in time; last result: {result:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -647,7 +648,7 @@ async fn test_update_system_config_does_not_backfill_existing_api_keys() {
     db.update_system_config("api_key_default_ttl_seconds", "1", Some(1))
         .unwrap();
 
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let deleted = db.cleanup_expired_api_keys().unwrap();
     assert_eq!(deleted, 0);
     assert!(
@@ -674,7 +675,7 @@ async fn test_cleanup_does_not_expire_explicit_permanent_api_key() {
         .unwrap();
     assert!(key_info.expires_at.is_none());
 
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let deleted = db.cleanup_expired_api_keys().unwrap();
     assert_eq!(deleted, 0);
 

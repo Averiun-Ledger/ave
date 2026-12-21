@@ -68,6 +68,15 @@ use test_log::test;
 #[test(tokio::test)]
 // El contrato es invalido, se aborata la request
 async fn test_invalid_contract() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        test_invalid_contract_inner(),
+    )
+    .await
+    .expect("test_invalid_contract timed out");
+}
+
+async fn test_invalid_contract_inner() {
     //  Ephemeral -> Bootstrap ≤- Addressable
     let (nodes, _dirs) =
         create_nodes_and_connections(CreateNodesAndConnectionsConfig {
@@ -97,9 +106,17 @@ async fn test_invalid_contract() {
         },
     });
 
-    emit_fact(node, governance_id.clone(), json, true)
+    let request_id = emit_fact(node, governance_id.clone(), json, false)
         .await
         .unwrap();
+    wait_request_state_bounded(
+        node,
+        request_id,
+        100,
+        &|state| matches!(state, RequestState::Abort { .. }),
+        "Abort",
+    )
+    .await;
 
     let state = get_subject(node, governance_id.clone(), None, true)
         .await
@@ -1154,7 +1171,7 @@ async fn test_gov_compile_staging_swept_on_approval_reject() {
         }
     });
 
-    let request_id = emit_fact(&node1.api, governance_id.clone(), json, true)
+    let request_id = emit_fact(&node1.api, governance_id.clone(), json, false)
         .await
         .unwrap();
 
@@ -1218,11 +1235,26 @@ async fn test_gov_compile_staging_swept_on_approval_reject() {
         }
     });
 
-    let request_id = emit_fact(&node1.api, governance_id.clone(), json, true)
+    let request_id = emit_fact(&node1.api, governance_id.clone(), json, false)
         .await
         .unwrap();
-    assert_eq!(staging_dirs(&node1_contracts).len(), 1);
-    assert_eq!(staging_dirs(&node2_contracts).len(), 1);
+    for (label, dir) in
+        [("node1", &node1_contracts), ("node2", &node2_contracts)]
+    {
+        let started = std::time::Instant::now();
+        while staging_dirs(dir).is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{label} compile staging was never created before approval"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            staging_dirs(dir).len(),
+            1,
+            "{label} must hold exactly one compile staging dir"
+        );
+    }
 
     emit_approve(
         &node1.api,
@@ -12659,11 +12691,16 @@ async fn test_requester_reboot_resumes_inflight_compile_request() {
         }
     });
 
-    emit_fact(&node1.api, governance_id.clone(), json, false)
+    let request_id = emit_fact(&node1.api, governance_id.clone(), json, false)
         .await
         .unwrap();
-
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_request_state(
+        &node1.api,
+        request_id.clone(),
+        Some(RequestState::Validation),
+    )
+    .await
+    .unwrap();
     let state = get_subject(&node1.api, governance_id.clone(), None, true)
         .await
         .unwrap();
@@ -12695,7 +12732,9 @@ async fn test_requester_reboot_resumes_inflight_compile_request() {
     .await;
     node_running(&node1.api).await.unwrap();
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait_request_state(&node1.api, request_id, Some(RequestState::Validation))
+        .await
+        .unwrap();
     let state = get_subject(&node1.api, governance_id.clone(), None, true)
         .await
         .unwrap();
@@ -14077,24 +14116,36 @@ async fn test_schema_add_with_dead_pool_parks_and_recovers() {
     // aborta la gobernanza. Sin deadline fijo: bajo carga todo llega
     // tarde; lo que delata un fallo real es un estado terminal
     // distinto (commiteada o abortada), que falla rápido.
+    let started = tokio::time::Instant::now();
+    let mut last_state = None;
+    let mut last_error: Option<String> = None;
     loop {
-        if let Ok(state) = node1.api.get_request_state(request_id.clone()).await
-        {
-            match state.state {
-                RequestState::Reboot | RequestState::RebootTimeOut { .. } => {
-                    break;
+        match node1.api.get_request_state(request_id.clone()).await {
+            Ok(state) => {
+                last_state = Some(state.state.clone());
+                match state.state {
+                    RequestState::Reboot
+                    | RequestState::RebootTimeOut { .. } => {
+                        break;
+                    }
+                    RequestState::Finish
+                    | RequestState::Abort { .. }
+                    | RequestState::Invalid { .. } => {
+                        panic!(
+                            "con el pool muerto la request debe aparcarse, no {:?}",
+                            state.state
+                        );
+                    }
+                    _ => {}
                 }
-                RequestState::Finish
-                | RequestState::Abort { .. }
-                | RequestState::Invalid { .. } => {
-                    panic!(
-                        "con el pool muerto la request debe aparcarse, no {:?}",
-                        state.state
-                    );
-                }
-                _ => {}
             }
+            Err(error) => last_error = Some(error.to_string()),
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(180),
+            "timeout waiting for request to park in Reboot/RebootTimeout; last state: {last_state:?}; last error: {}",
+            last_error.as_deref().unwrap_or("<none>")
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 

@@ -28,7 +28,10 @@ use ave_common::{
 };
 use ave_core::{
     Api,
-    approval::{request::ApprovalReq, response::ApprovalRes},
+    approval::{
+        request::{ApprovalReq, StoredApproval},
+        response::ApprovalRes,
+    },
     config::ApprovalConfig,
     helpers::network::{
         ActorMessage, NetworkMessage,
@@ -250,6 +253,77 @@ async fn wait_abort_recorded(
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     panic!("timeout waiting for the abort record of {request_id}");
+}
+
+/// Polls until an approver node has registered its pending approval
+/// collection for the request, returning the request payload. Fixed
+/// sleeps race the validator-to-approver delivery under loaded suites.
+async fn wait_stored_approval_registered(
+    node: &Api,
+    governance_id: &ave_common::identity::DigestIdentifier,
+    state: Option<ApprovalState>,
+) -> StoredApproval {
+    let started = Instant::now();
+    loop {
+        let last_error = match node
+            .get_approval(governance_id.clone(), state.clone())
+            .await
+        {
+            Ok(Some(stored)) => return stored,
+            Ok(None) => "<none>".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "approval collection not registered in time: {last_error}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_approval_registered(
+    node: &Api,
+    governance_id: &ave_common::identity::DigestIdentifier,
+    state: Option<ApprovalState>,
+) -> ApprovalReq {
+    wait_stored_approval_registered(node, governance_id, state)
+        .await
+        .request
+}
+
+/// Polls until the approver has registered the collection for this
+/// exact request id and, optionally, in the requested state.
+async fn wait_approval_for_request(
+    node: &Api,
+    governance_id: &ave_common::identity::DigestIdentifier,
+    request_id: &ave_common::identity::DigestIdentifier,
+    state: Option<ApprovalState>,
+) -> StoredApproval {
+    let started = Instant::now();
+    let wanted_id = request_id.to_string();
+    loop {
+        let last_seen = match node
+            .get_approval(governance_id.clone(), None)
+            .await
+        {
+            Ok(Some(stored))
+                if stored.request_id == wanted_id
+                    && state.as_ref().is_none_or(|s| &stored.state == s) =>
+            {
+                return stored;
+            }
+            Ok(Some(other)) => {
+                format!("{} in state {:?}", other.request_id, other.state)
+            }
+            Ok(None) => "<none>".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "approval collection for request {request_id} not registered in time; last seen: {last_seen}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Builds a signed vote for the given approval request, exactly as the
@@ -550,7 +624,7 @@ async fn test_approval_auto_commit_evidence() {
     // Approvers = {Owner, Approver1, Approver2}, quorum fixed 2: all
     // three auto-accept, the approval closes on its own.
     let json = add_fake_member("AveNode1");
-    emit_fact(owner, governance_id.clone(), json, true)
+    emit_fact(owner, governance_id.clone(), json, false)
         .await
         .unwrap();
 
@@ -621,7 +695,7 @@ async fn test_approval_manual_pending_to_commit() {
         owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -695,7 +769,7 @@ async fn test_approval_rejection_commits_event() {
         owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -759,7 +833,7 @@ async fn test_approval_early_rejection_no_deadline_wait() {
         owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -1255,7 +1329,7 @@ async fn test_approval_deadline_tick_closes_without_votes() {
             ]
         }
     });
-    let request_id = emit_fact(owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     emit_approve(
@@ -1380,8 +1454,11 @@ async fn test_approval_validator_restart_mid_collection() {
         .await
         .unwrap();
 
-    // Emit and kill the remote validator before it can ACK.
-    emit_fact(
+    // Kill the remote validator before the request starts collecting:
+    // the approval request still reaches the approver from the local
+    // validator, and the restarted validator rejoins mid-collection.
+    nodes[2].kill().await;
+    let request_id = emit_fact(
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
@@ -1389,9 +1466,14 @@ async fn test_approval_validator_restart_mid_collection() {
     )
     .await
     .unwrap();
-    nodes[2].kill().await;
+    wait_approval_for_request(
+        nodes[3].api(),
+        &governance_id,
+        &request_id,
+        None,
+    )
+    .await;
 
-    tokio::time::sleep(Duration::from_secs(4)).await;
     let relay_peer = nodes[0].data.api.peer_id().to_string();
     let relay_addr = nodes[0].data.listen_address.clone();
     nodes[2].restart(&relay_peer, &relay_addr).await;
@@ -1466,6 +1548,11 @@ async fn test_approval_validator_crash_replaced_from_pool() {
         .await
         .unwrap();
 
+    // Kill the remote validator before the request starts: when it was
+    // selected, the keepalive drops it and the reserve replaces it; the
+    // vote waits below for the pending collection to register on the
+    // manual approver, so no fixed delay is needed.
+    nodes[2].kill().await;
     let request_id = emit_fact(
         &owner,
         governance_id.clone(),
@@ -1474,11 +1561,6 @@ async fn test_approval_validator_crash_replaced_from_pool() {
     )
     .await
     .unwrap();
-    nodes[2].kill().await;
-
-    // Let the keepalive drop the crashed validator and the replacement
-    // register as asker, then cast the manual vote.
-    tokio::time::sleep(Duration::from_secs(4)).await;
     emit_approve(
         &approver,
         governance_id.clone(),
@@ -1689,7 +1771,6 @@ async fn test_approval_owner_restart_mid_collection() {
     );
 
     nodes[1].kill().await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
 
     // Approver2 votes while the requester is down: its vote is persisted
     // at the approver and resent on the recovery re-survey.
@@ -1738,7 +1819,7 @@ async fn test_approval_owner_abort_mid_collection() {
         owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -1768,7 +1849,7 @@ async fn test_approval_owner_abort_mid_collection() {
         owner,
         governance_id.clone(),
         add_fake_member("AveNode2"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -1827,7 +1908,7 @@ async fn test_approval_superseded_request_no_mixing() {
         owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -1950,8 +2031,20 @@ async fn test_approval_validator_state_expires_after_ttl() {
     )
     .await
     .unwrap();
+    wait_request_state(
+        &owner,
+        request_id.clone(),
+        Some(RequestState::Approval),
+    )
+    .await
+    .unwrap();
+    wait_approval_registered(
+        nodes[3].api(),
+        &governance_id,
+        Some(ApprovalState::Pending),
+    )
+    .await;
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
     nodes[1].kill().await;
     // The 7 s deadline plus the 2 x 1 s keepalive grace lapse: the
     // remote validator's collection is long expired.
@@ -2072,7 +2165,6 @@ async fn test_approval_late_vote_after_close_ignored() {
     .unwrap();
 
     wait_held_validation_req(&owner, &val1_pk).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
 
     // Approver2's vote reaches Validator1 after the close: the
     // collection is still alive there, so the vote is merged and pushed
@@ -2080,31 +2172,25 @@ async fn test_approval_late_vote_after_close_ignored() {
     // every vote report. The vote echoes the request manager version
     // tracked for the request (the collection gated on it), not the
     // governance version.
-    let req = nodes[4]
-        .api()
-        .get_approval(governance_id.clone(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .request;
+    let stored =
+        wait_stored_approval_registered(nodes[4].api(), &governance_id, None)
+            .await;
+    let req = stored.request.clone();
     let vote = craft_vote(&req, &governance_id, &nodes[4].data.keys, true);
     let version = owner
         .get_request_state(request_id.clone())
         .await
         .unwrap()
         .version;
-    inject_vote(
+    tell_vote_to_worker(
         nodes[2].api(),
-        &val1_pk,
-        &governance_id,
+        &format!("/user/node/subject_manager/{governance_id}/validator"),
         vote,
         &request_id,
         version,
         &nodes[4].public_key(),
     )
     .await;
-
-    tokio::time::sleep(Duration::from_secs(1)).await;
 
     // The validation request flows: Validator1 verifies the closed
     // evidence data-only and signs. No reboot is involved: the whole
@@ -2162,23 +2248,16 @@ async fn test_approval_late_vote_after_close_ignored() {
     // Approver2 answers its still-pending approval entity once the
     // request is over: depending on the local cleanup timing this is a
     // no-op or an error; either way the network ignores the late vote.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    if let Ok(Some(stored)) = nodes[4]
+    let _ = nodes[4]
         .api()
-        .get_approval(governance_id.clone(), None)
-        .await
-    {
-        let _ = nodes[4]
-            .api()
-            .approve(
-                governance_id.clone(),
-                ApprovalStateRes::Accepted,
-                stored.request_id,
-                stored.version,
-                stored.request.issued_at.as_nanos(),
-            )
-            .await;
-    }
+        .approve(
+            governance_id.clone(),
+            ApprovalStateRes::Accepted,
+            stored.request_id,
+            stored.version,
+            stored.request.issued_at.as_nanos(),
+        )
+        .await;
 
     // The next request runs its approval round unaffected.
     emit_fact(
@@ -2220,7 +2299,7 @@ async fn test_approval_double_vote_excluded() {
     // Approvers = {Owner, Approver1, Approver2} fixed 2, the owner is
     // the only validator. Everyone is manual.
     let json = two_approvers_setup(nodes[2].api(), nodes[3].api());
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     emit_approve(
@@ -2247,7 +2326,13 @@ async fn test_approval_double_vote_excluded() {
     // key goes straight into the mailbox of the ephemeral approval-phase
     // worker that holds the owner's collection for this request: the
     // pair is a double vote and Approver1 is excluded from the count.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait_request_state(
+        &owner,
+        request_id.clone(),
+        Some(RequestState::Approval),
+    )
+    .await
+    .unwrap();
     emit_approve(
         nodes[2].api(),
         governance_id.clone(),
@@ -2257,13 +2342,8 @@ async fn test_approval_double_vote_excluded() {
     )
     .await
     .unwrap();
-    let req = nodes[2]
-        .api()
-        .get_approval(governance_id.clone(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .request;
+    let req =
+        wait_approval_registered(nodes[2].api(), &governance_id, None).await;
     let vote = craft_vote(&req, &governance_id, &nodes[2].data.keys, false);
     // The vote must echo the request manager version tracked for the
     // request (the collection gates on it), not the governance version.
@@ -2356,7 +2436,7 @@ async fn test_approval_forged_votes_ignored() {
     // Approvers = {Owner, Approver1, Approver2} fixed 2, the owner is
     // the only validator. Everyone is manual.
     let json = two_approvers_setup(nodes[2].api(), nodes[3].api());
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     emit_approve(
@@ -2379,20 +2459,21 @@ async fn test_approval_forged_votes_ignored() {
     .await
     .unwrap();
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait_request_state(
+        &owner,
+        request_id.clone(),
+        Some(RequestState::Approval),
+    )
+    .await
+    .unwrap();
 
     // (a) vote from a key outside the approver set, (b) reject content
     // carrying a real approver accept signature: the claimed signer
     // passes the membership gates but the signature check drops it.
     // Forged first, while the collection is guaranteed open: the
     // honest votes below would close it and stop the worker.
-    let req = nodes[2]
-        .api()
-        .get_approval(governance_id.clone(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .request;
+    let req =
+        wait_approval_registered(nodes[2].api(), &governance_id, None).await;
     let outsider = KeyPair::Ed25519(Ed25519Signer::generate().unwrap());
     let outsider_pk = outsider.public_key();
     let foreign = craft_vote(&req, &governance_id, &outsider, true);
@@ -2531,7 +2612,7 @@ async fn test_approval_approver_ignores_forged_probes() {
             ]
         }
     });
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     emit_approve(
@@ -2554,14 +2635,15 @@ async fn test_approval_approver_ignores_forged_probes() {
     .unwrap();
 
     // The real probe lands first: the approver stores it pending.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let stored = nodes[2]
-        .api()
-        .get_approval(governance_id.clone(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .request;
+    wait_request_state(
+        &owner,
+        request_id.clone(),
+        Some(RequestState::Approval),
+    )
+    .await
+    .unwrap();
+    let stored =
+        wait_approval_registered(nodes[2].api(), &governance_id, None).await;
     let version = owner
         .get_request_state(request_id.clone())
         .await
@@ -2715,7 +2797,7 @@ async fn test_approval_status_asks_only_want_missing_votes() {
             ]
         }
     });
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     emit_approve(
@@ -2852,7 +2934,7 @@ async fn test_approval_probes_full_once_then_hash() {
             ]
         }
     });
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     emit_approve(
@@ -2971,7 +3053,7 @@ async fn test_approval_need_full_recovers_missing_request() {
             ]
         }
     });
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     emit_approve(
@@ -3119,8 +3201,8 @@ async fn test_approval_stale_approver_unavailable_then_votes() {
     .unwrap();
     wait_subject_sn(&owner, governance_id.clone(), 2, 90).await;
 
-    // Approver2 never receives event 2: it stays at sn 1.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Approver2 never receives event 2 (the inbound push is dropped
+    // permanently): it stays at sn 1 without waiting a settle window.
     let state = approver_2
         .get_subject_state(governance_id.clone())
         .await
@@ -3223,7 +3305,7 @@ async fn test_approval_double_vote_partial_observation() {
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -3266,13 +3348,8 @@ async fn test_approval_double_vote_partial_observation() {
     // the requester's ephemeral approval-phase worker (the one holding
     // its collection for this request): it is queued before the held
     // accept is released, so the worker always merges the reject first.
-    let req = nodes[3]
-        .api()
-        .get_approval(governance_id.clone(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .request;
+    let req =
+        wait_approval_registered(nodes[3].api(), &governance_id, None).await;
     let vote = craft_vote(&req, &governance_id, &nodes[3].data.keys, false);
     // The vote must echo the request manager version tracked for the
     // request (the collection gates on it), not the governance version.
@@ -3412,7 +3489,7 @@ async fn test_approval_owner_recovery_resurvey() {
             ]
         }
     });
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     emit_approve(
@@ -3433,7 +3510,7 @@ async fn test_approval_owner_recovery_resurvey() {
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -3444,9 +3521,30 @@ async fn test_approval_owner_recovery_resurvey() {
     )
     .await
     .unwrap();
+    for approver in [nodes[3].api(), nodes[4].api()] {
+        wait_approval_registered(
+            approver,
+            &governance_id,
+            Some(ApprovalState::Pending),
+        )
+        .await;
+    }
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
     nodes[1].kill().await;
+
+    // Hold the vote reports at Validator1 so the held count proves both
+    // votes were collected there while the requester is down.
+    nodes[2]
+        .api()
+        .test_install_fault(FaultRule {
+            direction: FaultDirection::Outbound,
+            message: FaultMessage::ApprovalVoteReport,
+            peer: None,
+            remaining: None,
+            action: FaultAction::Hold,
+        })
+        .await
+        .unwrap();
 
     // Both approvers vote while the requester is down: Validator1
     // collects the quorum on its own.
@@ -3461,7 +3559,9 @@ async fn test_approval_owner_recovery_resurvey() {
         .await
         .unwrap();
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait_held_count(nodes[2].api(), 2, 30).await;
+    nodes[2].api().test_clear_held_outbound().await.unwrap();
+    nodes[2].api().test_clear_faults().await.unwrap();
 
     let relay_peer = nodes[0].data.api.peer_id().to_string();
     let relay_addr = nodes[0].data.listen_address.clone();
@@ -3589,7 +3689,7 @@ async fn test_approval_owner_role_matrix() {
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode3"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -3634,7 +3734,7 @@ async fn test_approval_owner_role_matrix() {
             ]
         }
     });
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     wait_request_state(
@@ -3727,7 +3827,7 @@ async fn test_approval_non_validator_ask_ignored() {
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -3741,13 +3841,8 @@ async fn test_approval_non_validator_ask_ignored() {
 
     // Approver2 (not a validator) re-sends the request to Approver1:
     // the delivery and the re-ask are both ignored by the gate.
-    let req = nodes[2]
-        .api()
-        .get_approval(governance_id.clone(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .request;
+    let req =
+        wait_approval_registered(nodes[2].api(), &governance_id, None).await;
     let version = req.gov_version;
     let signed_req = Signed::new(req, &nodes[1].data.keys).unwrap();
     for _ in 0..2 {
@@ -3848,7 +3943,7 @@ async fn test_approval_validator_set_follows_governance_changes() {
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -3882,7 +3977,7 @@ async fn test_approval_validator_set_follows_governance_changes() {
             }
         }
     });
-    let request_id = emit_fact(&owner, governance_id.clone(), json, true)
+    let request_id = emit_fact(&owner, governance_id.clone(), json, false)
         .await
         .unwrap();
     wait_request_state(
@@ -3914,7 +4009,7 @@ async fn test_approval_validator_set_follows_governance_changes() {
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode2"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -3927,13 +4022,8 @@ async fn test_approval_validator_set_follows_governance_changes() {
     .unwrap();
 
     // Validator1 is no longer a validator: its ask is ignored.
-    let req = nodes[3]
-        .api()
-        .get_approval(governance_id.clone(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .request;
+    let req =
+        wait_approval_registered(nodes[3].api(), &governance_id, None).await;
     let version = req.gov_version;
     let signed_req = Signed::new(req, &nodes[1].data.keys).unwrap();
     inject_ask(
@@ -4806,7 +4896,6 @@ async fn test_approval_validation_uses_fresh_random_set() {
     .unwrap();
 
     wait_held_count(&owner, 1, 30).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let collectors: HashSet<PublicKey> = owner
         .test_held_outbound()
         .await
@@ -5071,7 +5160,7 @@ async fn test_approval_governance_commit_purges_stale_state() {
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode1"),
-        true,
+        false,
     )
     .await
     .unwrap();
@@ -5118,7 +5207,7 @@ async fn test_approval_governance_commit_purges_stale_state() {
         &owner,
         governance_id.clone(),
         add_fake_member("AveNode2"),
-        true,
+        false,
     )
     .await
     .unwrap();

@@ -8199,7 +8199,7 @@ async fn sink_get_events_reconstructs_events() {
         &node.api,
         governance_id.clone(),
         example_schema_governance_fact(),
-        true,
+        false,
     )
     .await
     .unwrap();

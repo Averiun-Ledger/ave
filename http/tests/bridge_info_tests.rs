@@ -347,7 +347,12 @@ async fn test_request_deserialization() {
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
     let res: Value;
+    let __http_poll_started_1 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_1.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -430,8 +435,8 @@ async fn test_approval_deserialization() {
     .await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
-    let res: Value;
-    loop {
+    let started = std::time::Instant::now();
+    let approval = loop {
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/approvals/{}", request_data.subject_id)),
@@ -440,17 +445,19 @@ async fn test_approval_deserialization() {
             None,
         )
         .await;
-
-        if status.is_success() {
-            res = body;
-            break;
-        } else {
-            tokio::time::sleep(Duration::from_secs(1)).await
+        assert!(status.is_success(), "get approval failed: {body}");
+        let approval: Option<ApprovalEntry> =
+            serde_json::from_value(body).unwrap();
+        if let Some(approval) = approval {
+            break approval;
         }
-    }
-
-    let approval: Option<ApprovalEntry> = serde_json::from_value(res).unwrap();
-    let approval = approval.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "pending approval for {} was never registered",
+            request_data.subject_id
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
 
     assert_eq!(approval.state, ApprovalState::Pending);
     assert_eq!(approval.request.sn, 1);
@@ -999,7 +1006,12 @@ async fn test_update_and_transfer_deserialization() {
 
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_3 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_3.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -1022,7 +1034,12 @@ async fn test_update_and_transfer_deserialization() {
             .await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
     let subject_id = request_data.subject_id.clone();
+    let __http_poll_started_4 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_4.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -1106,7 +1123,12 @@ async fn test_gov_sub_deserialization() {
     let body = create_governance(&client, &server, None).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
     let governance_id = request_data.subject_id;
+    let __http_poll_started_5 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_5.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -1133,7 +1155,12 @@ async fn test_gov_sub_deserialization() {
             .await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_6 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_6.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -1231,7 +1258,12 @@ async fn test_gov_sub_deserialization() {
     let request_data: RequestData = serde_json::from_value(body).unwrap();
     let subject_id_2_2 = request_data.subject_id;
 
+    let __http_poll_started_7 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_7.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -1252,7 +1284,12 @@ async fn test_gov_sub_deserialization() {
     let body = eol_req(&client, &server, &subject_id_2_1).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_8 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_8.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -1273,7 +1310,12 @@ async fn test_gov_sub_deserialization() {
     let body = eol_req(&client, &server, &subject_id_2_2).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_9 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_9.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -1457,7 +1499,12 @@ async fn test_gov_sub_deserialization() {
     let body = eol_req(&client, &server, &governance_id).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_10 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_10.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server.url(&format!("/requests/{}", request_data.request_id)),
@@ -1551,7 +1598,12 @@ async fn test_subject_deserialization() {
     let request_data: RequestData = serde_json::from_value(body).unwrap();
     let governance_id = request_data.subject_id;
 
+    let __http_poll_started_11 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_11.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server1.url(&format!("/requests/{}", request_data.request_id)),
@@ -1627,7 +1679,12 @@ async fn test_subject_deserialization() {
     .await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_12 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_12.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server1.url(&format!("/requests/{}", request_data.request_id)),
@@ -1705,7 +1762,12 @@ async fn test_subject_deserialization() {
         transfer_req(&client, &server1, &governance_id, &public_key_2).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_13 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_13.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server1.url(&format!("/requests/{}", request_data.request_id)),
@@ -1738,7 +1800,12 @@ async fn test_subject_deserialization() {
     let body = reject_req(&client, &server2, &governance_id).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_14 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_14.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server2.url(&format!("/requests/{}", request_data.request_id)),
@@ -1784,7 +1851,12 @@ async fn test_subject_deserialization() {
         transfer_req(&client, &server1, &governance_id, &public_key_2).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_15 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_15.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server1.url(&format!("/requests/{}", request_data.request_id)),
@@ -1817,7 +1889,12 @@ async fn test_subject_deserialization() {
     let body = confirm_req(&client, &server2, &governance_id).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_16 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_16.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server2.url(&format!("/requests/{}", request_data.request_id)),
@@ -1850,7 +1927,12 @@ async fn test_subject_deserialization() {
     let body = eol_req(&client, &server2, &governance_id).await;
     let request_data: RequestData = serde_json::from_value(body).unwrap();
 
+    let __http_poll_started_17 = std::time::Instant::now();
     loop {
+        assert!(
+            __http_poll_started_17.elapsed() < Duration::from_secs(180),
+            "HTTP poll condition not reached in time"
+        );
         let (status, body) = make_request(
             &client,
             &server2.url(&format!("/requests/{}", request_data.request_id)),

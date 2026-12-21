@@ -11152,7 +11152,6 @@ async fn remote_tracker_resolve_fault_releases_lease() {
             .unwrap(),
         "the tracker must go idle after the copy"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
     node_running(&rita).await.unwrap();
 
     // Reboot with the same storage: the applied prefix persists
@@ -11206,7 +11205,6 @@ async fn remote_tracker_resolve_fault_releases_lease() {
             .unwrap(),
         "the tracker must go idle after the copy"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
     node_running(&rita).await.unwrap();
 
     // Arm the one-shot fault here, right before the delivery
@@ -23559,7 +23557,6 @@ async fn remote_scope_mismatch_rejects_before_write() {
     get_subject(&b, subject_id.clone(), Some(1), true)
         .await
         .unwrap();
-    b.test_clear_faults().await.unwrap();
     let b_ledger = b
         .test_get_tracker_ledger(subject_id.clone(), 10)
         .await
@@ -23610,6 +23607,10 @@ async fn remote_scope_mismatch_rejects_before_write() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Release the peer only after proving the mismatched copy wrote
+    // nothing; until then its own outbound distribution keeps being
+    // dropped so it cannot race the assertion with a valid copy.
+    b.test_clear_faults().await.unwrap();
     // Matching scope applies.
     a.test_inject_inbound(
         mk_res(vec![create_ev, fact_ev], Some(governance_id.clone())),

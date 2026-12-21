@@ -326,11 +326,20 @@ async fn test_auth_blocking_in_flight_metric_tracks_running_tasks() {
         .await
         .expect("blocking task started in time")
         .expect("blocking task start signal");
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let mut text = String::new();
-    encode(&mut text, &registry).expect("encode metrics");
-    assert_eq!(metric_value(&text, "auth_db_blocking_in_flight"), 1.0);
+    let started = std::time::Instant::now();
+    loop {
+        let mut text = String::new();
+        encode(&mut text, &registry).expect("encode metrics");
+        if metric_value(&text, "auth_db_blocking_in_flight") == 1.0 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "in-flight gauge never reflected the running blocking task"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     release_tx.send(()).expect("release task");
     handle.await.expect("join task").expect("task result");
@@ -432,7 +441,7 @@ async fn test_zero_ttl_api_key_never_expires() {
     );
 
     // Should still work after a delay
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
         db.authenticate_api_key_request(&api_key, None, "/peer-id")
             .is_ok()

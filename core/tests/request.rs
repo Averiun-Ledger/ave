@@ -163,23 +163,35 @@ async fn wait_validation_or_distribution(
     api: &Api,
     request_id: DigestIdentifier,
 ) {
+    let started = tokio::time::Instant::now();
+    let mut last_state = None;
+    let mut last_error: Option<String> = None;
     loop {
-        if let Ok(state) = api.get_request_state(request_id.clone()).await {
-            match &state.state {
-                RequestState::Validation | RequestState::Distribution => {
-                    return;
+        match api.get_request_state(request_id.clone()).await {
+            Ok(state) => {
+                last_state = Some(state.state.clone());
+                match &state.state {
+                    RequestState::Validation | RequestState::Distribution => {
+                        return;
+                    }
+                    RequestState::Finish
+                    | RequestState::Abort { .. }
+                    | RequestState::Invalid { .. } => {
+                        panic!(
+                            "request reached terminal state {:?} before the kill",
+                            state.state
+                        );
+                    }
+                    _ => {}
                 }
-                RequestState::Finish
-                | RequestState::Abort { .. }
-                | RequestState::Invalid { .. } => {
-                    panic!(
-                        "request reached terminal state {:?} before the kill",
-                        state.state
-                    );
-                }
-                _ => {}
             }
+            Err(error) => last_error = Some(error.to_string()),
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(180),
+            "timeout waiting for Validation/Distribution; last state: {last_state:?}; last error: {}",
+            last_error.as_deref().unwrap_or("<none>")
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -188,21 +200,33 @@ async fn wait_validation_or_distribution(
 /// distribution hold makes it wait there. `Finish` before the kill
 /// means the hold did not bite and fails loud.
 async fn wait_distribution(api: &Api, request_id: DigestIdentifier) {
+    let started = tokio::time::Instant::now();
+    let mut last_state = None;
+    let mut last_error: Option<String> = None;
     loop {
-        if let Ok(state) = api.get_request_state(request_id.clone()).await {
-            match &state.state {
-                RequestState::Distribution => return,
-                RequestState::Finish
-                | RequestState::Abort { .. }
-                | RequestState::Invalid { .. } => {
-                    panic!(
-                        "request reached terminal state {:?} before the kill",
-                        state.state
-                    );
+        match api.get_request_state(request_id.clone()).await {
+            Ok(state) => {
+                last_state = Some(state.state.clone());
+                match &state.state {
+                    RequestState::Distribution => return,
+                    RequestState::Finish
+                    | RequestState::Abort { .. }
+                    | RequestState::Invalid { .. } => {
+                        panic!(
+                            "request reached terminal state {:?} before the kill",
+                            state.state
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            Err(error) => last_error = Some(error.to_string()),
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(180),
+            "timeout waiting for Distribution; last state: {last_state:?}; last error: {}",
+            last_error.as_deref().unwrap_or("<none>")
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

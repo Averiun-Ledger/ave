@@ -52,6 +52,11 @@ use tokio_util::sync::CancellationToken;
 pub static PORT_COUNTER: AtomicU16 = AtomicU16::new(45000);
 pub static CONTRACTS_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Hard ceiling for any polling wait in the integration suites: a
+/// regression must fail with the observed state/error instead of
+/// hanging behind an unbounded helper.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Local rustup toolchain name building for `pin`: tests vote and
 /// validate exactly like production, so pins resolve to the real
 /// installed toolchains they name (never system cargo).
@@ -689,6 +694,7 @@ pub async fn get_subject(
     // under load never fails: only a stuck subject times out.
     let mut count = 0;
     let mut last_sn: Option<u64> = None;
+    let started = tokio::time::Instant::now();
     loop {
         if let Ok(state) = node.get_subject_state(subject_id.clone()).await {
             if let Some(sn) = sn {
@@ -699,7 +705,8 @@ pub async fn get_subject(
                     count = 0;
                 }
                 last_sn = Some(state.sn);
-                if timeout && count > 100 {
+                if (timeout && count > 100) || started.elapsed() >= WAIT_TIMEOUT
+                {
                     return Err(format!(
                         "timeout waiting for subject {} at sn {}, actual sn {}",
                         subject_id, sn, state.sn
@@ -709,7 +716,8 @@ pub async fn get_subject(
             } else {
                 return Ok(state);
             }
-        } else if timeout && count > 100 {
+        } else if (timeout && count > 100) || started.elapsed() >= WAIT_TIMEOUT
+        {
             return Err(format!(
                 "timeout waiting for subject {} at sn {:?}",
                 subject_id, sn
@@ -718,9 +726,7 @@ pub async fn get_subject(
         }
 
         tokio::time::sleep(Duration::from_millis(300)).await;
-        if timeout {
-            count += 1;
-        }
+        count += 1;
     }
 }
 
@@ -736,6 +742,7 @@ pub async fn get_events(
     // ledger times out.
     let mut count = 0;
     let mut last_len: Option<usize> = None;
+    let started = tokio::time::Instant::now();
     loop {
         if let Ok(state) = node
             .get_events(
@@ -754,7 +761,7 @@ pub async fn get_events(
                 count = 0;
             }
             last_len = Some(state.events.len());
-            if timeout && count > 100 {
+            if (timeout && count > 100) || started.elapsed() >= WAIT_TIMEOUT {
                 return Err(format!(
                     "timeout waiting for events {} at len {}, actual len {}",
                     subject_id,
@@ -763,7 +770,8 @@ pub async fn get_events(
                 )
                 .into());
             }
-        } else if timeout && count > 100 {
+        } else if (timeout && count > 100) || started.elapsed() >= WAIT_TIMEOUT
+        {
             return Err(format!(
                 "timeout waiting for events {} at len {}",
                 subject_id, expected_len
@@ -772,9 +780,7 @@ pub async fn get_events(
         }
 
         tokio::time::sleep(Duration::from_millis(300)).await;
-        if timeout {
-            count += 1;
-        }
+        count += 1;
     }
 }
 
@@ -784,8 +790,9 @@ pub async fn get_abort_request(
     subject_id: DigestIdentifier,
     request_id: DigestIdentifier,
 ) -> Result<PaginatorAborts, Box<dyn std::error::Error>> {
+    let started = tokio::time::Instant::now();
     loop {
-        if let Ok(state) = node
+        let last_error = match node
             .get_aborts(
                 subject_id.clone(),
                 AbortsQuery {
@@ -798,7 +805,14 @@ pub async fn get_abort_request(
             )
             .await
         {
-            return Ok(state);
+            Ok(state) => return Ok(state),
+            Err(error) => error.to_string(),
+        };
+        if started.elapsed() >= WAIT_TIMEOUT {
+            return Err(format!(
+                "timeout waiting for abort query of {request_id}: {last_error}"
+            )
+            .into());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -810,62 +824,80 @@ pub async fn wait_request_state(
     request_id: DigestIdentifier,
     request_state: Option<RequestState>,
 ) -> Result<RequestState, Box<dyn std::error::Error>> {
+    let started = tokio::time::Instant::now();
+    let mut last_state = None;
+    let mut last_error: Option<String> = None;
     loop {
-        if let Ok(state) = node.get_request_state(request_id.clone()).await {
-            if let Some(request_state) = request_state.clone() {
-                match (request_state.clone(), state.state.clone()) {
-                    (RequestState::InQueue, RequestState::InQueue)
-                    | (RequestState::Handling, RequestState::Handling)
-                    | (
-                        RequestState::Invalid { .. },
-                        RequestState::Invalid { .. },
-                    )
-                    | (
-                        RequestState::Abort { .. },
-                        RequestState::Abort { .. },
-                    )
-                    | (RequestState::Reboot, RequestState::Reboot)
-                    | (
-                        RequestState::RebootDiff { .. },
-                        RequestState::RebootDiff { .. },
-                    )
-                    | (
-                        RequestState::RebootTimeOut { .. },
-                        RequestState::RebootTimeOut { .. },
-                    )
-                    | (RequestState::Evaluation, RequestState::Evaluation)
-                    | (RequestState::Approval, RequestState::Approval)
-                    | (RequestState::Validation, RequestState::Validation)
-                    | (
-                        RequestState::Distribution,
-                        RequestState::Distribution,
-                    )
-                    | (RequestState::Finish, RequestState::Finish) => {
-                        return Ok(state.state);
+        match node.get_request_state(request_id.clone()).await {
+            Ok(state) => {
+                last_state = Some(state.state.clone());
+                if let Some(request_state) = request_state.clone() {
+                    match (request_state.clone(), state.state.clone()) {
+                        (RequestState::InQueue, RequestState::InQueue)
+                        | (RequestState::Handling, RequestState::Handling)
+                        | (
+                            RequestState::Invalid { .. },
+                            RequestState::Invalid { .. },
+                        )
+                        | (
+                            RequestState::Abort { .. },
+                            RequestState::Abort { .. },
+                        )
+                        | (RequestState::Reboot, RequestState::Reboot)
+                        | (
+                            RequestState::RebootDiff { .. },
+                            RequestState::RebootDiff { .. },
+                        )
+                        | (
+                            RequestState::RebootTimeOut { .. },
+                            RequestState::RebootTimeOut { .. },
+                        )
+                        | (
+                            RequestState::Evaluation,
+                            RequestState::Evaluation,
+                        )
+                        | (RequestState::Approval, RequestState::Approval)
+                        | (
+                            RequestState::Validation,
+                            RequestState::Validation,
+                        )
+                        | (
+                            RequestState::Distribution,
+                            RequestState::Distribution,
+                        )
+                        | (RequestState::Finish, RequestState::Finish) => {
+                            return Ok(state.state);
+                        }
+                        // Terminal states never transition: waiting for
+                        // anything else while the request already finished,
+                        // aborted or was invalidated can not succeed no
+                        // matter the load — fail fast instead of hanging
+                        // forever and hiding the real outcome.
+                        (_, RequestState::Finish)
+                        | (_, RequestState::Abort { .. })
+                        | (_, RequestState::Invalid { .. }) => {
+                            panic!(
+                                "request {:?} ended in {:?}, waited for {:?}",
+                                request_id, state.state, request_state
+                            );
+                        }
+                        _ => {}
                     }
-                    // Terminal states never transition: waiting for
-                    // anything else while the request already finished,
-                    // aborted or was invalidated can not succeed no
-                    // matter the load — fail fast instead of hanging
-                    // forever and hiding the real outcome.
-                    (_, RequestState::Finish)
-                    | (_, RequestState::Abort { .. })
-                    | (_, RequestState::Invalid { .. }) => {
-                        panic!(
-                            "request {:?} ended in {:?}, waited for {:?}",
-                            request_id, state.state, request_state
-                        );
-                    }
-                    _ => {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
+                } else {
+                    return Ok(state.state);
                 }
-            } else {
-                return Ok(state.state);
             }
-        } else {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            Err(error) => last_error = Some(error.to_string()),
         }
+        if started.elapsed() >= WAIT_TIMEOUT {
+            return Err(format!(
+                "timeout waiting for request {request_id} at {:?}; last state: {last_state:?}; last error: {}",
+                request_state,
+                last_error.as_deref().unwrap_or("<none>")
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
@@ -884,21 +916,35 @@ pub async fn wait_request(
     node: &Api,
     request_id: DigestIdentifier,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let started = tokio::time::Instant::now();
+    let mut last_state = None;
+    let mut last_error: Option<String> = None;
     loop {
-        if let Ok(state) = node.get_request_state(request_id.clone()).await {
-            match state.state {
-                RequestState::Approval
-                | RequestState::Abort { .. }
-                | RequestState::Invalid { .. }
-                | RequestState::Finish => break,
-                _ => {}
+        match node.get_request_state(request_id.clone()).await {
+            Ok(state) => {
+                last_state = Some(state.state.clone());
+                match state.state {
+                    RequestState::Abort { .. }
+                    | RequestState::Invalid { .. }
+                    | RequestState::Finish => break,
+                    _ => {}
+                }
             }
+            Err(error) => last_error = Some(error.to_string()),
+        }
+        if started.elapsed() >= WAIT_TIMEOUT {
+            return Err(format!(
+                "timeout waiting for request {request_id}; last state: {last_state:?}; last error: {}",
+                last_error.as_deref().unwrap_or("<none>")
+            )
+            .into());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
-    // Segundo para que la información se escriba en el sumidero
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Side effects ordered before Finish are already durable when the
+    // tracking state becomes terminal; callers that inspect a sink poll
+    // for the concrete event instead of sleeping here.
     Ok(())
 }
 
@@ -906,11 +952,20 @@ pub async fn wait_request(
 pub async fn node_running(
     node: &Api,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let started = tokio::time::Instant::now();
+    let mut last_error: Option<String> = None;
     loop {
-        if let Ok(state) = node.get_network_state().await
-            && state == MonitorNetworkState::Running
-        {
-            break;
+        match node.get_network_state().await {
+            Ok(MonitorNetworkState::Running) => break,
+            Ok(_) => {}
+            Err(error) => last_error = Some(error.to_string()),
+        }
+        if started.elapsed() >= WAIT_TIMEOUT {
+            return Err(format!(
+                "timeout waiting for network Running: {}",
+                last_error.as_deref().unwrap_or("<none>")
+            )
+            .into());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -961,13 +1016,27 @@ pub async fn emit_approve(
         let stored = {
             let started = tokio::time::Instant::now();
             loop {
-                if let Ok(Some(stored)) =
-                    node.get_approval(governance_id.clone(), None).await
+                let last_seen = match node
+                    .get_approval(governance_id.clone(), None)
+                    .await
                 {
-                    break stored;
-                }
-                if started.elapsed() >= Duration::from_secs(10) {
-                    return Err("approval not registered in time".into());
+                    Ok(Some(stored))
+                        if stored.request_id == request_id.to_string() =>
+                    {
+                        break stored;
+                    }
+                    Ok(Some(other)) => format!(
+                        "request {} in state {:?}",
+                        other.request_id, other.state
+                    ),
+                    Ok(None) => "<none>".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                if started.elapsed() >= Duration::from_secs(30) {
+                    return Err(format!(
+                        "approval collection for request {request_id} not registered in time; last seen: {last_seen}"
+                    )
+                    .into());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -1006,15 +1075,29 @@ pub async fn emit_approve(
         return Ok(());
     }
 
+    let started = tokio::time::Instant::now();
+    let mut last_state = None;
+    let mut last_error: Option<String> = None;
     loop {
-        if let Ok(state) = node.get_request_state(request_id.clone()).await {
-            match state.state {
-                RequestState::Approval
-                | RequestState::Abort { .. }
-                | RequestState::Invalid { .. }
-                | RequestState::Finish => break,
-                _ => {}
+        match node.get_request_state(request_id.clone()).await {
+            Ok(state) => {
+                last_state = Some(state.state.clone());
+                match state.state {
+                    RequestState::Approval
+                    | RequestState::Abort { .. }
+                    | RequestState::Invalid { .. }
+                    | RequestState::Finish => break,
+                    _ => {}
+                }
             }
+            Err(error) => last_error = Some(error.to_string()),
+        }
+        if started.elapsed() >= WAIT_TIMEOUT {
+            return Err(format!(
+                "timeout after approve for request {request_id}; last state: {last_state:?}; last error: {}",
+                last_error.as_deref().unwrap_or("<none>")
+            )
+            .into());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -1169,7 +1252,7 @@ pub async fn wait_sink_events(
     subject_id: DigestIdentifier,
     expected_len: usize,
 ) -> Result<Vec<DataToSink>, Box<dyn Error>> {
-    let mut attempts = 0;
+    let started = tokio::time::Instant::now();
     loop {
         let page = node
             .get_sink_events(
@@ -1186,7 +1269,7 @@ pub async fn wait_sink_events(
             return Ok(page.events);
         }
 
-        if attempts > 100 {
+        if started.elapsed() >= WAIT_TIMEOUT {
             return Err(format!(
                 "timeout waiting for sink events for subject {} at len {}, actual len {}",
                 subject_id,
@@ -1196,7 +1279,6 @@ pub async fn wait_sink_events(
             .into());
         }
 
-        attempts += 1;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -1215,15 +1297,20 @@ pub async fn wait_artifact_bytes(
     let dir = contracts_path.join("contracts").join(artifact_name);
     let path = dir.join("contract.wasm");
     let precompiled = dir.join("contract.cwasm");
-    for _ in 0..100 {
+    let started = tokio::time::Instant::now();
+    loop {
         if precompiled.exists()
             && let Ok(bytes) = fs::read(&path)
         {
             return bytes;
         }
+        assert!(
+            started.elapsed() < WAIT_TIMEOUT,
+            "timeout waiting for artifact {}",
+            path.display()
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    panic!("timeout waiting for artifact {}", path.display());
 }
 
 // Espera acotada a que el artefacto wasm de un schema exista en disco
@@ -1240,17 +1327,19 @@ pub async fn wait_artifact_bytes_eq(
     let dir = contracts_path.join("contracts").join(artifact_name);
     let path = dir.join("contract.wasm");
     let precompiled = dir.join("contract.cwasm");
-    for _ in 0..100 {
+    let started = tokio::time::Instant::now();
+    loop {
         if precompiled.exists()
             && let Ok(bytes) = fs::read(&path)
             && bytes == expected
         {
             return;
         }
+        assert!(
+            started.elapsed() < WAIT_TIMEOUT,
+            "timeout waiting for artifact {} with expected bytes",
+            path.display()
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    panic!(
-        "timeout waiting for artifact {} with expected bytes",
-        path.display()
-    );
 }

@@ -91,13 +91,16 @@ impl TestSink {
 
     /// Wait until `count` events have been received.
     pub async fn wait_for_count(&self, count: usize, timeout: bool) {
+        let started = tokio::time::Instant::now();
         let mut attempts = 0;
         loop {
             let current = self.state.lock().await.events.len();
             if current >= count {
                 return;
             }
-            if timeout && attempts > 100 {
+            if (timeout && attempts > 100)
+                || started.elapsed() >= Duration::from_secs(120)
+            {
                 panic!(
                     "test sink did not receive {} events; received {}",
                     count, current
