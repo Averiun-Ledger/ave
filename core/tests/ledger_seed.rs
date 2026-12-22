@@ -100,6 +100,18 @@ async fn emit_fact_timed(
     .await
 }
 
+async fn submit_fact_timed(
+    node: &ave_core::Api,
+    subject: DigestIdentifier,
+    payload: Value,
+) -> Result<DigestIdentifier, Box<dyn std::error::Error>> {
+    budgeted(
+        &format!("fact submission on {subject}"),
+        emit_fact(node, subject.clone(), payload, false),
+    )
+    .await
+}
+
 async fn emit_fact_viewpoints_timed(
     node: &ave_core::Api,
     subject: DigestIdentifier,
@@ -904,7 +916,7 @@ async fn seed_ledger_db() {
             "members": {"add": [{"name": "RejectedMember", "key": fake_key}]},
         });
         let request_id =
-            emit_fact_timed(api0, gov.clone(), json).await.unwrap();
+            submit_fact_timed(api0, gov.clone(), json).await.unwrap();
         emit_approve(
             api1,
             gov.clone(),
@@ -962,7 +974,7 @@ async fn seed_ledger_db() {
             }]},
         });
         let request_id =
-            emit_fact_timed(api0, gov.clone(), json).await.unwrap();
+            submit_fact_timed(api0, gov.clone(), json).await.unwrap();
         emit_approve(
             api1,
             gov.clone(),
