@@ -121,14 +121,13 @@ impl WitnessesRegister {
                     let stint_window = data
                         .ownership_transitions
                         .iter()
-                        .filter(|stint| {
+                        .rfind(|stint| {
                             stint.owner == *creator
                                 && stint.outcome
                                     == OwnershipStintOutcome::Confirmed
                                 && stint.from_sn <= sn
                                 && sn <= stint.exit_sn
                         })
-                        .last()
                         .map(|stint| (stint.gov_lo, stint.gov_hi));
                     let legacy = data.ownership_transitions.is_empty();
                     if stint_window.is_none() && !legacy {
@@ -592,8 +591,12 @@ impl WitnessesRegister {
             return Ok(None);
         };
 
+        let identity = TrackerIdentity {
+            namespace: namespace.to_owned(),
+            schema_id: schema_id.clone(),
+        };
         self.access_limit_for_transfer_data(
-            ctx, subject_id, node, namespace, schema_id, data, cached,
+            ctx, subject_id, node, identity, data, cached,
         )
         .await
     }
@@ -603,8 +606,7 @@ impl WitnessesRegister {
         ctx: &ActorContext<Self>,
         subject_id: &DigestIdentifier,
         node: &PublicKey,
-        namespace: &str,
-        schema_id: &SchemaType,
+        identity: TrackerIdentity,
         data: &TransferData,
         cached: &mut Option<(SnLimit, Option<PublicKey>)>,
     ) -> Result<Option<u64>, ActorError> {
@@ -622,10 +624,7 @@ impl WitnessesRegister {
                     data,
                     subject_id.clone(),
                     cached,
-                    TrackerIdentity {
-                        namespace: namespace.to_owned(),
-                        schema_id: schema_id.clone(),
-                    },
+                    identity,
                 )
                 .await?;
 
@@ -644,10 +643,7 @@ impl WitnessesRegister {
                     data,
                     subject_id.clone(),
                     cached,
-                    TrackerIdentity {
-                        namespace: namespace.to_owned(),
-                        schema_id: schema_id.clone(),
-                    },
+                    identity,
                 )
                 .await?;
 
@@ -1082,7 +1078,7 @@ impl WitnessesRegister {
 
             if is_direct && better_sn.is_none_or(|bs| old_data.sn > bs) {
                 better_sn = Some(old_data.sn);
-                effective_owner = Some(creator.clone());
+                effective_owner = Some(creator);
             }
         }
 
@@ -1248,7 +1244,7 @@ impl WitnessesRegister {
                                 .is_some());
                         if ok {
                             working.actual_new_owner_data = Some((
-                                req.new_owner.clone(),
+                                req.new_owner,
                                 event.gov_version,
                             ));
                         }

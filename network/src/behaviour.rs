@@ -7,8 +7,8 @@ use crate::{
     metrics::NetworkMetrics,
     routing::{self},
     utils::{
-        IDENTIFY_PROTOCOL, LimitsConfig, REQRES_PROTOCOL, ROUTING_PROTOCOL,
-        USER_AGENT,
+        IDENTIFY_PROTOCOL, InertConnectionHandler, LimitsConfig,
+        REQRES_PROTOCOL, ROUTING_PROTOCOL, USER_AGENT,
     },
 };
 
@@ -18,6 +18,7 @@ use crate::MemoryLimitsConfig;
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol,
     connection_limits::{self, ConnectionLimits},
+    core::{Endpoint, transport::PortUse},
     identify::{self, Info as IdentifyInfo, UpgradeError},
     identity::PublicKey,
     kad::PeerInfo,
@@ -26,14 +27,17 @@ use libp2p::{
         self, Config as ReqResConfig, ProtocolSupport, ResponseChannel,
     },
     swarm::{
-        ConnectionId, NetworkBehaviour, StreamUpgradeError,
-        behaviour::toggle::Toggle,
+        ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour,
+        StreamUpgradeError, THandler, THandlerInEvent, THandlerOutEvent,
+        ToSwarm, behaviour::toggle::Toggle,
     },
 };
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::{convert::Infallible, iter, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible, iter, sync::Arc, task::Poll, time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 /// The network composed behaviour.
@@ -52,9 +56,130 @@ pub struct Behaviour {
     /// The `identify` behaviour.
     identify: identify::Behaviour,
 
-    mem_limits: Toggle<memory_connection_limits::Behaviour>,
+    /// Connection and memory limits.
+    limits: ConnectionLimitsBehaviour,
+}
 
-    conn_limits: connection_limits::Behaviour,
+/// Combined connection and memory limits behaviour.
+pub struct ConnectionLimitsBehaviour {
+    memory: Toggle<memory_connection_limits::Behaviour>,
+    connections: connection_limits::Behaviour,
+}
+
+impl NetworkBehaviour for ConnectionLimitsBehaviour {
+    type ConnectionHandler = InertConnectionHandler;
+    type ToSwarm = Event;
+
+    fn handle_pending_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<(), ConnectionDenied> {
+        self.memory.handle_pending_inbound_connection(
+            connection_id,
+            local_addr,
+            remote_addr,
+        )?;
+        self.connections.handle_pending_inbound_connection(
+            connection_id,
+            local_addr,
+            remote_addr,
+        )
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        let _ = self.memory.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )?;
+        let _ = self.connections.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )?;
+        Ok(InertConnectionHandler)
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        maybe_peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+        effective_role: Endpoint,
+    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        let mut combined_addresses = self
+            .memory
+            .handle_pending_outbound_connection(
+                connection_id,
+                maybe_peer,
+                addresses,
+                effective_role,
+            )?;
+        combined_addresses.extend(
+            self.connections.handle_pending_outbound_connection(
+                connection_id,
+                maybe_peer,
+                addresses,
+                effective_role,
+            )?,
+        );
+        Ok(combined_addresses)
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: Endpoint,
+        port_use: PortUse,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        let _ = self.memory.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )?;
+        let _ = self.connections.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )?;
+        Ok(InertConnectionHandler)
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm) {
+        self.memory.on_swarm_event(event);
+        self.connections.on_swarm_event(event);
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        _peer_id: PeerId,
+        _connection_id: ConnectionId,
+        _event: THandlerOutEvent<Self>,
+    ) {
+    }
+
+    fn poll(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        Poll::Pending
+    }
 }
 
 impl Behaviour {
@@ -167,8 +292,10 @@ impl Behaviour {
                 limits,
             ),
             req_res,
-            mem_limits,
-            conn_limits: connection_limits::Behaviour::new(conn_limmits),
+            limits: ConnectionLimitsBehaviour {
+                memory: mem_limits,
+                connections: connection_limits::Behaviour::new(conn_limmits),
+            },
         }
     }
 

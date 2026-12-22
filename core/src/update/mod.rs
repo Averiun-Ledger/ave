@@ -597,22 +597,20 @@ impl Handler<Self> for Update {
                 ] {
                     if let Ok(worker) =
                         ctx.system().get_actor::<DistriWorker>(&path).await
-                    {
-                        if let Err(e) = worker
+                        && let Err(e) = worker
                             .tell(
                                 DistriWorkerMessage::ClearDeadSupervisedRounds {
                                     subject_id: self.subject_id.clone(),
                                 },
                             )
                             .await
-                        {
-                            debug!(
-                                msg_type = "Run",
-                                subject_id = %self.subject_id,
-                                error = %e,
-                                "Clear of dead rounds found no worker"
-                            );
-                        }
+                    {
+                        debug!(
+                            msg_type = "Run",
+                            subject_id = %self.subject_id,
+                            error = %e,
+                            "Clear of dead rounds found no worker"
+                        );
                     }
                 }
                 self.retry_round = self.retry_round.saturating_add(1);

@@ -1761,7 +1761,7 @@ impl<T: Debug + Serialize> NetworkWorker<T> {
                                                 if addr.is_empty() {
                                                     self.schedule_retry(peer, ScheduleType::Discover);
                                                 } else {
-                                                    self.schedule_retry(peer, ScheduleType::Dial(addr.clone()));
+                                                    self.schedule_retry(peer, ScheduleType::Dial(addr));
                                                 }
                                         } else {
                                             self.schedule_retry(peer, ScheduleType::Discover);

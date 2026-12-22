@@ -35,8 +35,11 @@ use ave_build;
 pub(crate) const BUILD_TIMEOUT: Duration =
     Duration::from_secs(ave_build::BUILD_TIMEOUT_SECS);
 
+#[cfg(any(feature = "compiler-service", feature = "toolchain"))]
 pub(crate) const BUILD_TARGET_DIR: &str = ".build-target";
+#[cfg(any(feature = "compiler-service", feature = "toolchain"))]
 pub(crate) const SHARED_CARGO_HOME_DIR: &str = ".cargo-home";
+#[cfg(any(feature = "compiler-service", feature = "toolchain"))]
 pub(crate) const VENDOR_DIR: &str = "vendor";
 const ARTIFACT_PRECOMPILED: &str = "contract.cwasm";
 const LEGACY_ARTIFACT_METADATA: &str = "contract.json";
@@ -68,6 +71,7 @@ pub fn compilation_toml() -> String {
 /// suffix into artifacts. `None` when the vendor dir is absent or
 /// the build dir escapes the root: then no vendor section is
 /// emitted, same as before.
+#[cfg(any(feature = "compiler-service", feature = "toolchain"))]
 pub(crate) fn vendor_dir_for_build(
     build_dir: &Path,
     contracts_root: &Path,
@@ -82,6 +86,7 @@ pub(crate) fn vendor_dir_for_build(
 /// problems stay local-fatal here (disk, toolchain probe); the
 /// caller decides verdicts. A failed build also carries its stderr
 /// tail for the log — the vote itself carries no details.
+#[cfg(any(feature = "compiler-service", feature = "toolchain"))]
 pub(crate) fn map_build_error(error: ave_build::BuildError) -> CompilerError {
     use ave_build::BuildError as E;
     match error {

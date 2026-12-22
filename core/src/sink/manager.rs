@@ -780,7 +780,7 @@ impl Actor for SinkManager {
         // critical drain below then persists them before termination.
         self.shutting_down = true;
         let mut set = tokio::task::JoinSet::new();
-        for sink in self.sink_servers.keys().cloned().collect::<Vec<_>>() {
+        for sink in self.sink_servers.keys() {
             let child_name = format!("worker_{}", sink);
             if let Ok(worker) = ctx.get_child::<SinkWorker>(&child_name).await {
                 set.spawn(async move { worker.ask_stop().await });

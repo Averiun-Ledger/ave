@@ -34,6 +34,25 @@ use crate::common::{
     emit_reject, emit_transfer, get_subject, node_running,
 };
 
+async fn wait_verified_transfer_sn(
+    api: &ave_core::Api,
+    governance_id: &DigestIdentifier,
+    subject_id: &DigestIdentifier,
+) -> Option<(u64, PublicKey)> {
+    let mut current = None;
+    for _ in 0..300 {
+        current = api
+            .test_get_verified_transfer_sn(governance_id, subject_id.clone())
+            .await
+            .unwrap();
+        if current.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    current
+}
+
 /// Member of a test governance using the Example schema.
 struct MemberSpec<'a> {
     api: &'a ave_core::Api,
@@ -2455,9 +2474,7 @@ async fn remote_forged_external_aux_grants_nothing_without_evidence() {
         .await
         .unwrap();
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((2, alice_key.clone())),
         "the genuine hint must record its proof with the prefix"
     );
@@ -8564,9 +8581,7 @@ async fn remote_incremental_verification_stays_linear() {
         .await
         .unwrap();
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((17, bob_public.clone())),
         "the genuine hint must record its proof"
     );
@@ -8711,9 +8726,7 @@ async fn remote_incremental_verification_stays_linear() {
         .await
         .unwrap();
     assert_eq!(
-        w.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&w, &governance_id, &subject_id).await,
         Some((17, bob_public.clone())),
         "the genuine hint must record its proof"
     );
@@ -8829,9 +8842,7 @@ async fn remote_incremental_verification_stays_linear() {
         .await
         .unwrap();
     assert_eq!(
-        x.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&x, &governance_id, &subject_id).await,
         Some((17, bob_public.clone())),
         "the genuine hint must record its proof"
     );
@@ -9590,9 +9601,7 @@ async fn remote_divergent_branch_rebuilds_without_reusing_cursor() {
         "rebuilding the genuine prefix replays it once more"
     );
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((3, alice_key.clone())),
         "the genuine hint must record its proof"
     );
@@ -9986,9 +9995,7 @@ async fn remote_suffix_dedup_ignores_exact_replays() {
         "rebuilding the genuine prefix replays it once more"
     );
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((3, alice_key.clone())),
         "the genuine hint must record its proof"
     );
@@ -10360,9 +10367,7 @@ async fn remote_deferred_overflow_evicts_whole_chain() {
         .await
         .unwrap();
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((4, alice_key.clone())),
         "the genuine hint must record its proof"
     );
@@ -10716,9 +10721,7 @@ async fn remote_deferred_global_budget_evicts_lru_subject() {
         "the surviving cursor resumes instead of rebuilding"
     );
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_b.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_b).await,
         Some((3, alice_key.clone())),
         "the surviving prefix must record its proof"
     );
@@ -10751,9 +10754,7 @@ async fn remote_deferred_global_budget_evicts_lru_subject() {
         "the evicted chain rebuilds authoritatively once"
     );
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_a.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_a).await,
         Some((3, alice_key.clone())),
         "the genuine hint must record its proof"
     );
@@ -13796,9 +13797,7 @@ async fn remote_registered_prefix_rejoins_after_cursor_eviction() {
         "the rejoined prefix applies and holds nothing back"
     );
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((3, alice_key.clone())),
         "the rejoined chain records its proof"
     );
@@ -15315,9 +15314,7 @@ async fn remote_ownership_projection_stays_linear_across_transfers() {
         .await
         .unwrap();
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((11, x_public.clone())),
         "the genuine hint must record its proof from the last sender"
     );
@@ -15695,9 +15692,7 @@ async fn remote_ownership_changes_stay_linear() {
         .await
         .unwrap();
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((25, alice_key.clone())),
         "the genuine hint must record its proof from the fixed sender"
     );
@@ -16596,9 +16591,7 @@ async fn remote_unique_owners_stay_linear() {
         .await
         .unwrap();
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((25, last_sender_key.clone())),
         "the genuine hint must record its proof from the fixed sender"
     );
@@ -17587,9 +17580,7 @@ async fn remote_unique_owners_stay_linear_half() {
         .await
         .unwrap();
     assert_eq!(
-        rita.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
-            .await
-            .unwrap(),
+        wait_verified_transfer_sn(&rita, &governance_id, &subject_id).await,
         Some((13, last_sender_key.clone())),
         "the genuine hint must record its proof from the fixed sender"
     );

@@ -3,9 +3,13 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use libp2p::{
     Multiaddr, PeerId,
+    core::upgrade::DeniedUpgrade,
     identity::{self},
     multihash::Multihash,
-    swarm::ConnectionId,
+    swarm::{
+        ConnectionHandler, ConnectionHandlerEvent, ConnectionId,
+        SubstreamProtocol, handler::ConnectionEvent,
+    },
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::time::Instant;
@@ -16,15 +20,58 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque},
     str::FromStr,
+    task::{Context, Poll},
     time::Duration,
 };
 
-#[cfg(not(any(test, feature = "test")))]
 use ip_network::IpNetwork;
-#[cfg(not(any(test, feature = "test")))]
 use libp2p::multiaddr::Protocol;
 
 const TARGET: &str = "ave::network::utils";
+
+/// Connection handler that neither negotiates protocols nor emits events.
+pub struct InertConnectionHandler;
+
+impl ConnectionHandler for InertConnectionHandler {
+    type FromBehaviour = ();
+    type ToBehaviour = ();
+    type InboundProtocol = DeniedUpgrade;
+    type OutboundProtocol = DeniedUpgrade;
+    type InboundOpenInfo = ();
+    type OutboundOpenInfo = ();
+
+    fn listen_protocol(
+        &self,
+    ) -> SubstreamProtocol<Self::InboundProtocol, Self::InboundOpenInfo> {
+        SubstreamProtocol::new(DeniedUpgrade, ())
+    }
+
+    fn poll(
+        &mut self,
+        _cx: &mut Context<'_>,
+    ) -> Poll<
+        ConnectionHandlerEvent<
+            Self::OutboundProtocol,
+            Self::OutboundOpenInfo,
+            Self::ToBehaviour,
+        >,
+    > {
+        Poll::Pending
+    }
+
+    fn on_behaviour_event(&mut self, _event: Self::FromBehaviour) {}
+
+    fn on_connection_event(
+        &mut self,
+        _event: ConnectionEvent<
+            Self::InboundProtocol,
+            Self::OutboundProtocol,
+            Self::InboundOpenInfo,
+            Self::OutboundOpenInfo,
+        >,
+    ) {
+    }
+}
 pub const NOISE_PROTOCOL: &str = "ave-p2p-v1";
 pub const REQRES_PROTOCOL: &str = "/ave/reqres/1.0.0";
 pub const ROUTING_PROTOCOL: &str = "/ave/routing/1.0.0";
@@ -563,7 +610,7 @@ fn multiaddr(addr: &str) -> Option<Multiaddr> {
 // NB: Currently all DNS names are allowed and no check for TLD suffixes is done
 // because the set of valid domains is highly dynamic and would require frequent
 // updates, for example by utilising publicsuffix.org or IANA.
-#[cfg(not(any(test, feature = "test")))]
+#[cfg_attr(any(test, feature = "test"), allow(dead_code))]
 pub fn is_global(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| match p {
         Protocol::Ip4(ip) => IpNetwork::from(ip).is_global(),

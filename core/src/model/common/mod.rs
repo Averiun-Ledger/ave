@@ -1353,6 +1353,7 @@ where
 {
     let store = ctx.get_child::<Store<A>>("store").await?;
     let _ = store.ask(StoreCommand::Purge).await?;
+    drop(store);
 
     Ok(())
 }
@@ -1366,6 +1367,7 @@ where
 {
     let store = ctx.get_child::<Store<A>>("store").await?;
     let response = store.ask(StoreCommand::LastEvent).await?;
+    drop(store);
 
     match response {
         StoreResponse::LastEvent(event) => Ok(event),
@@ -1392,6 +1394,7 @@ where
             to: last_sn.saturating_add(quantity),
         })
         .await?;
+    drop(store);
 
     match response {
         StoreResponse::Events(events) => Ok(events),

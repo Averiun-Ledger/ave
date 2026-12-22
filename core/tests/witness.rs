@@ -10096,10 +10096,19 @@ async fn test_verified_transfer_not_reused_across_senders() {
     get_subject(&r, subject_id.clone(), Some(1), true)
         .await
         .unwrap();
-    assert_eq!(
-        r.test_get_verified_transfer_sn(&governance_id, subject_id.clone())
+    let mut verified = None;
+    for _ in 0..300 {
+        verified = r
+            .test_get_verified_transfer_sn(&governance_id, subject_id.clone())
             .await
-            .unwrap(),
+            .unwrap();
+        if verified.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        verified,
         Some((2, alice_key.clone())),
         "round one must record the firm transfer proof from Alice"
     );

@@ -1147,10 +1147,7 @@ impl TransferVerifier {
                 },
             )
             .await;
-        match outcome {
-            Ok(loaded) => loaded,
-            Err(_) => None,
-        }
+        outcome.unwrap_or_default()
     }
 
     /// Identity of the exact replay inputs: chain tip plus every
@@ -2055,7 +2052,7 @@ impl TransferVerifier {
                     proven.insert(event.sn);
                 }
                 if let Some(result) = evaluation.evaluator_response_ok()
-                    && apply_patch(&mut cursor.properties, result.patch.clone())
+                    && apply_patch(&mut cursor.properties, result.patch)
                         .is_err()
                 {
                     break;

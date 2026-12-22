@@ -44,3 +44,5 @@ sink-grpc = ["tonic", "tonic-prost", "prost", "tonic-prost-build", "protoc-bin-v
 compiler-grpc = ["tonic", "tonic-prost", "prost", "tonic-prost-build", "protoc-bin-vendored"]
 openapi = ["utoipa"]
 typescript = ["ts-rs"]
+
+[lints]

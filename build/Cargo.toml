@@ -18,3 +18,5 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "fs", "p
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[lints]

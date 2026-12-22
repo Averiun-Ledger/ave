@@ -44,8 +44,9 @@ pub mod profile {
     pub const STRIP_SYMBOLS: bool = true;
 }
 
-/// A frozen dependency set: versioned file plus its provenance, so
-/// anyone can tell WHICH set a pin builds with and where it came
+/// A frozen dependency set: versioned file plus its provenance.
+///
+/// Anyone can tell WHICH set a pin builds with and where it came
 /// from. In the current development phase v1 is refreshed in place
 /// and its registry hash is updated atomically.
 #[derive(Debug, Clone, Copy)]
@@ -117,10 +118,12 @@ pub fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-/// The shared frozen set itself, for tools that provision a new pin
-/// reusing the current dependencies (the common case: new rustc, same
-/// deps). Dependency refreshes replace v1 and its registered hash;
-/// a separate lockfile is only needed for incompatible dependency sets.
+/// The shared frozen set itself.
+///
+/// For tools that provision a new pin reusing the current dependencies
+/// (the common case: new rustc, same deps). Dependency refreshes replace
+/// v1 and its registered hash; a separate lockfile is only needed for
+/// incompatible dependency sets.
 pub const fn shared_contract_lockfile() -> &'static str {
     include_str!("../pins/contract-v1.Cargo.lock")
 }

@@ -1995,9 +1995,11 @@ impl Handler<Self> for WitnessesRegister {
                         &subject_id,
                         &data,
                         node,
-                        namespace,
-                        schema_id,
-                        actual_sn,
+                        TrackerParams {
+                            namespace,
+                            schema_id,
+                            actual_sn,
+                        },
                         OwnerContext {
                             owner,
                             gov_version: owner_gov_version,

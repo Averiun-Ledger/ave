@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::governance::sn_register::SnLimit;
-use crate::model::common::{IntervalSet, OwnerContext, TrackerIdentity};
+use crate::model::common::{
+    IntervalSet, OwnerContext, TrackerIdentity, TrackerParams,
+};
 use ave_actors::{ActorContext, ActorError};
 use ave_common::identity::{DigestIdentifier, PublicKey};
 use ave_common::{Namespace, SchemaType};
@@ -261,21 +263,20 @@ impl WitnessesRegister {
         node: PublicKey,
         identity: TrackerIdentity,
         owner_ctx: OwnerContext,
-        cached_search: Option<(SnLimit, Option<PublicKey>)>,
     ) -> Result<(WitnessStatus, Option<(SnLimit, Option<PublicKey>)>), ActorError>
     {
         // Status, limits and the search cache are all derived from the
-        // same ownership used by the window below: reusing a search
-        // from another ownership could promote a stale LastSn past an
-        // old-owner cap.
-        let mut cached = cached_search;
+        // same ownership used by the window below.
+        let mut cached = None;
         let access_sn = self
             .access_limit_for_transfer_data(
                 ctx,
                 subject_id,
                 &node,
-                &identity.namespace,
-                &identity.schema_id,
+                TrackerIdentity {
+                    namespace: identity.namespace.clone(),
+                    schema_id: identity.schema_id.clone(),
+                },
                 data,
                 &mut cached,
             )
@@ -302,28 +303,30 @@ impl WitnessesRegister {
             )
             .await;
 
-        let mut create_access = false;
-        let mut create_gov_version_limit = GovVersionLimit::None;
-        if let Some(owner) = owner_ctx.owner
-            && let Some(gov_version) = owner_ctx.gov_version
-        {
-            create_access = self.has_create_access_for_node_at_version(
-                &node,
-                &owner,
-                &identity.schema_id,
-                &identity.namespace,
-                gov_version,
-            );
-            create_gov_version_limit = self
-                .create_gov_version_limit_for_node(
-                    &node,
-                    &owner,
-                    &identity.schema_id,
-                    &identity.namespace,
-                    gov_version,
+        let (create_access, create_gov_version_limit) =
+            if let Some(owner) = owner_ctx.owner
+                && let Some(gov_version) = owner_ctx.gov_version
+            {
+                (
+                    self.has_create_access_for_node_at_version(
+                        &node,
+                        &owner,
+                        &identity.schema_id,
+                        &identity.namespace,
+                        gov_version,
+                    ),
+                    self.create_gov_version_limit_for_node(
+                        &node,
+                        &owner,
+                        &identity.schema_id,
+                        &identity.namespace,
+                        gov_version,
+                    )
+                    .await,
                 )
-                .await;
-        }
+            } else {
+                (false, GovVersionLimit::None)
+            };
 
         Ok((
             WitnessStatus {
@@ -347,9 +350,7 @@ impl WitnessesRegister {
         subject_id: &DigestIdentifier,
         data: &TransferData,
         node: PublicKey,
-        namespace: String,
-        schema_id: SchemaType,
-        actual_sn: Option<u64>,
+        params: TrackerParams,
         owner_ctx: OwnerContext,
     ) -> Result<
         (
@@ -368,25 +369,15 @@ impl WitnessesRegister {
                 data,
                 node.clone(),
                 TrackerIdentity {
-                    namespace: namespace.clone(),
-                    schema_id: schema_id.clone(),
+                    namespace: params.namespace.clone(),
+                    schema_id: params.schema_id.clone(),
                 },
                 owner_ctx,
-                None,
             )
             .await?;
         let (sn, transfer_sn, clear_sn, ranges) = self
             .build_tracker_window_from_data(
-                ctx,
-                subject_id,
-                data,
-                &node,
-                crate::model::common::TrackerParams {
-                    namespace,
-                    schema_id,
-                    actual_sn,
-                },
-                cached,
+                ctx, subject_id, data, &node, params, cached,
             )
             .await?;
         Ok((status, sn, transfer_sn, clear_sn, ranges))

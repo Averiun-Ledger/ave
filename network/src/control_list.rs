@@ -1,9 +1,7 @@
 use ave_common::Error as CommonError;
 use libp2p::{
     Multiaddr, PeerId,
-    swarm::{
-        CloseConnection, ConnectionDenied, NetworkBehaviour, ToSwarm, dummy,
-    },
+    swarm::{CloseConnection, ConnectionDenied, NetworkBehaviour, ToSwarm},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -669,7 +667,7 @@ pub enum Event {
 }
 
 impl NetworkBehaviour for Behaviour {
-    type ConnectionHandler = dummy::ConnectionHandler;
+    type ConnectionHandler = crate::utils::InertConnectionHandler;
     type ToSwarm = Event;
 
     fn handle_established_inbound_connection(
@@ -681,7 +679,7 @@ impl NetworkBehaviour for Behaviour {
     ) -> Result<libp2p::swarm::THandler<Self>, ConnectionDenied> {
         self.check_lists(&peer)?;
 
-        Ok(dummy::ConnectionHandler)
+        Ok(crate::utils::InertConnectionHandler)
     }
 
     fn handle_pending_outbound_connection(
@@ -708,7 +706,7 @@ impl NetworkBehaviour for Behaviour {
     ) -> Result<libp2p::swarm::THandler<Self>, ConnectionDenied> {
         self.check_lists(&peer)?;
 
-        Ok(dummy::ConnectionHandler)
+        Ok(crate::utils::InertConnectionHandler)
     }
 
     fn on_swarm_event(&mut self, _: libp2p::swarm::FromSwarm) {}

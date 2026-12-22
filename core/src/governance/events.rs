@@ -3320,8 +3320,6 @@ pub fn schema_id_role_check_data(
                             },
                         });
                     }
-                    let quantity = quantity.clone();
-
                     if quantity == old_creator.quantity {
                         return Err(RunnerError::InvalidEvent {
                             location: "SchemaIdRole::check_data",
