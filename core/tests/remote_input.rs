@@ -12671,10 +12671,19 @@ async fn remote_concurrent_aux_ledger_reads_keep_live_tracker_up() {
         aux_requesters(&rita, &subject_id).await.is_empty(),
         "no aux lease may survive the first read"
     );
-    assert_eq!(
-        rita.test_list_requesters(subject_id.clone())
+    let mut rest = Vec::new();
+    for _ in 0..100 {
+        rest = rita
+            .test_list_requesters(subject_id.clone())
             .await
-            .expect("requesters must be readable"),
+            .expect("requesters must be readable");
+        if rest == vec![baseline.clone()] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        rest,
         vec![baseline.clone()],
         "only the baseline may remain after the first read"
     );

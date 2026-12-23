@@ -35,9 +35,7 @@ use libp2p::{
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::{
-    convert::Infallible, iter, sync::Arc, task::Poll, time::Duration,
-};
+use std::{convert::Infallible, iter, sync::Arc, task::Poll, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// The network composed behaviour.
@@ -117,9 +115,8 @@ impl NetworkBehaviour for ConnectionLimitsBehaviour {
         addresses: &[Multiaddr],
         effective_role: Endpoint,
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
-        let mut combined_addresses = self
-            .memory
-            .handle_pending_outbound_connection(
+        let mut combined_addresses =
+            self.memory.handle_pending_outbound_connection(
                 connection_id,
                 maybe_peer,
                 addresses,

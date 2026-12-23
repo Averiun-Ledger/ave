@@ -251,6 +251,10 @@ pub fn build_evaluate_info(
                     init_state: init_state.clone(),
                     state: state.clone(),
                     payload: fact_request.payload.clone(),
+                    // Signed request number: owner and validators build
+                    // it as `metadata.sn + 1`, so `1` is genesis (no
+                    // state) and anything above it is present.
+                    has_current_state: req.sn > 1,
                 })
             },
         ),
@@ -465,5 +469,76 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, EvaluatorError::InvalidEventRequest(_)));
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+    use ave_common::{
+        Namespace, SchemaType, ValueWrapper,
+        identity::{
+            DigestIdentifier, Signed,
+            keys::{Ed25519Signer, KeyPair},
+        },
+    };
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn tracker_req(sn: u64, state: ValueWrapper) -> EvaluationReq {
+        let signer = Ed25519Signer::generate().unwrap();
+        let public_key = KeyPair::Ed25519(signer.clone()).public_key();
+        let request = EventRequest::Fact(ave_common::request::FactRequest {
+            subject_id: DigestIdentifier::default(),
+            payload: ValueWrapper(json!({ "ModOne": { "data": 1 } })),
+            viewpoints: BTreeSet::new(),
+        });
+        EvaluationReq {
+            event_request: Arc::new(Signed::new(request, &signer).unwrap()),
+            governance_id: DigestIdentifier::default(),
+            data: EvaluateData::TrackerSchemasFact { state },
+            sn,
+            gov_version: 0,
+            namespace: Namespace::default(),
+            schema_id: SchemaType::Type("Example".to_owned()),
+            signer: public_key,
+            signer_is_owner: true,
+        }
+    }
+
+    fn build(req: &EvaluationReq) -> EvaluateInfo {
+        build_evaluate_info(
+            req,
+            &Some(ValueWrapper(json!({"one":1,"two":2,"three":3}))),
+            &EvalWorkerContext::TrackerFact {
+                issuers: BTreeSet::new(),
+                issuer_any: false,
+                schema_viewpoints: BTreeSet::new(),
+            },
+        )
+        .expect("tracker fact must build")
+    }
+
+    #[test]
+    fn genesis_request_is_absent_state() {
+        let info = build(&tracker_req(1, ValueWrapper(json!(null))));
+        match info {
+            EvaluateInfo::TrackerSchemasFact {
+                has_current_state, ..
+            } => assert!(!has_current_state),
+            other => panic!("unexpected info: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_genesis_request_is_present_even_for_null_state() {
+        let info = build(&tracker_req(2, ValueWrapper(json!(null))));
+        match info {
+            EvaluateInfo::TrackerSchemasFact {
+                has_current_state, ..
+            } => assert!(has_current_state),
+            other => panic!("unexpected info: {other:?}"),
+        }
     }
 }

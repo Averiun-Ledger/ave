@@ -266,6 +266,20 @@ impl ContractCompiler {
         }
     }
 
+    /// Creates a compiler whose contract module is already loaded in
+    /// the shared cache, so the first reconcile only re-verifies the
+    /// persisted bytes against the ledger anchor.
+    pub(crate) fn new_with_loaded_contract(
+        hash: HashAlgorithm,
+        our_key: Arc<PublicKey>,
+        contract: DigestIdentifier,
+    ) -> Self {
+        Self {
+            contract,
+            ..Self::new(hash, our_key)
+        }
+    }
+
     fn register_path(ctx: &ActorContext<Self>) -> ActorPath {
         ActorPath::from(format!("{}/contract_register", ctx.path().parent()))
     }

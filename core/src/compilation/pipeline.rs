@@ -521,7 +521,7 @@ pub fn validate_module(
     state: ValueWrapper,
 ) -> Result<(), CompilerError> {
     contract_runtime
-        .validate(module, &state)
+        .validate_with_deadline(module, &state, BUILD_TIMEOUT)
         .map_err(map_runtime_error_to_compiler_error)
 }
 
@@ -734,18 +734,29 @@ pub fn map_runtime_error_to_compiler_error(
         }
         // Deterministic (same fuel budget on every node): a contract
         // failure, never a broken-node signal.
-        RuntimeError::OutOfFuel { consumed } => CompilerError::FuelLimitError {
+        RuntimeError::OutOfFuel { stats } => CompilerError::FuelLimitError {
             details: format!(
-                "contract ran out of fuel after consuming {consumed} units"
+                "contract ran out of fuel after consuming {} units",
+                stats.fuel_consumed
             ),
         },
+        // A local ceiling may be larger on another compiler: report
+        // unavailable compilers instead of a verdict against the contract.
+        RuntimeError::ResourceLimit { resource, details } => {
+            CompilerError::CompilersUnavailable {
+                details: format!("{resource} limit: {details}"),
+            }
+        }
+        RuntimeError::InvalidLimits(details) => {
+            CompilerError::CompilersUnavailable { details }
+        }
         RuntimeError::FuelLimitError(details) => {
             CompilerError::FuelLimitError { details }
         }
-        // Build-time validation runs without a wall-clock deadline, so
-        // this is unreachable in practice. If it ever fires, this node
-        // cannot finish the build: report unavailable compilers (retry
-        // elsewhere), never a verdict against the contract.
+        // Build-time validation has a wall-clock deadline now. A local
+        // timeout means this compiler could not finish the build:
+        // report unavailable compilers (retry elsewhere), never a
+        // verdict against the contract.
         RuntimeError::DeadlineExceeded => CompilerError::CompilersUnavailable {
             details: "contract exceeded wall-clock deadline during validation"
                 .to_owned(),
@@ -1048,5 +1059,56 @@ mod tests {
             .await
             .expect("bytes must be readable");
         assert_eq!(back, bytes, "overwrite must hold exact bytes");
+    }
+}
+
+#[cfg(test)]
+mod resource_mapping_tests {
+    use ave_contract_sdk::runtime::{
+        ExecutionStats, ResourceKind, RuntimeError,
+    };
+
+    use super::{CompilerError, map_runtime_error_to_compiler_error};
+
+    #[test]
+    fn local_resource_limit_means_unavailable_compilers() {
+        let err =
+            map_runtime_error_to_compiler_error(RuntimeError::ResourceLimit {
+                resource: ResourceKind::Table,
+                details: "table growth denied".to_owned(),
+            });
+        assert!(matches!(err, CompilerError::CompilersUnavailable { .. }));
+    }
+
+    #[test]
+    fn out_of_fuel_is_a_contract_failure() {
+        let stats = ExecutionStats {
+            fuel_consumed: 7,
+            memory_bytes: 0,
+            fuel_exhausted: true,
+        };
+        let err =
+            map_runtime_error_to_compiler_error(RuntimeError::OutOfFuel {
+                stats,
+            });
+        assert!(matches!(err, CompilerError::FuelLimitError { .. }));
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::compilation_toml;
+
+    #[test]
+    fn contract_template_has_exact_version_and_no_local_path() {
+        let manifest = compilation_toml();
+        assert!(manifest.contains("ave-contract-sdk = \"=0.8.0\""));
+        assert!(!manifest.contains("path ="));
+        for forbidden in ["/home/", "/Users/", "C:\\", "D:\\"] {
+            assert!(
+                !manifest.contains(forbidden),
+                "template must not contain developer path {forbidden}"
+            );
+        }
     }
 }

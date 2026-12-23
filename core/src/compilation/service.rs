@@ -664,6 +664,9 @@ impl CompilerServer {
             pipeline::vendor_dir_for_build(&build_dir, &contracts_root);
         let offline = vendor_dir.is_some();
         let manifest_toml = pipeline::compilation_toml();
+        // Source checkouts use the local SDK when present; deployed
+        // compilers without it resolve the registry package.
+        let sdk_path_override = ave_build::local_sdk_override();
         let request = ave_build::BuildRequest {
             source: &source,
             manifest_toml: &manifest_toml,
@@ -692,6 +695,7 @@ impl CompilerServer {
             // never depend on the host kernel. Production compilers
             // and the dedicated sandbox tests set this.
             sandbox: false,
+            sdk_path_override,
         };
         let build_result = ave_build::build_contract_wasm(&build_dir, &request)
             .await

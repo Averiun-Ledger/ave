@@ -3601,16 +3601,40 @@ impl Governance {
         let is_compiler = self.is_compiler();
         let (whitelist_compilers, whitelist_evaluators) =
             self.artifact_whitelists();
+        let loaded_contracts = if is_compiler {
+            Some(CompilerSupport::contracts_helper(ctx).await?)
+        } else {
+            None
+        };
 
         for (id, schema) in schemas {
             let actor_name = format!("{}_contract_compiler", id);
-
-            let compiler = ctx
-                .create_child(
-                    &actor_name,
-                    ContractCompiler::new(*hash, self.our_key.clone()),
+            let contract_name = format!("{}_{}", subject_id, id);
+            let module_loaded = match &loaded_contracts {
+                Some(contracts) => {
+                    contracts.read().await.contains_key(&contract_name)
+                }
+                None => false,
+            };
+            let compiler_actor = if module_loaded {
+                let contract_hash =
+                    hash_borsh(&*hash.hasher(), &schema.contract).map_err(
+                        |e| ActorError::FunctionalCritical {
+                            description: format!(
+                                "Can not hash schema contract {id}: {e}"
+                            ),
+                        },
+                    )?;
+                ContractCompiler::new_with_loaded_contract(
+                    *hash,
+                    self.our_key.clone(),
+                    contract_hash,
                 )
-                .await?;
+            } else {
+                ContractCompiler::new(*hash, self.our_key.clone())
+            };
+            let compiler =
+                ctx.create_child(&actor_name, compiler_actor).await?;
             // This actor can be created after the apply started, so it
             // did not receive the initial governance-wide serving block.
             compiler
@@ -3623,7 +3647,6 @@ impl Governance {
                 ..
             } = schema;
 
-            let contract_name = format!("{}_{}", subject_id, id);
             let Some(contract_path) = join_contained(
                 &contracts_path.join("contracts"),
                 &contract_name,
@@ -5154,6 +5177,13 @@ impl Actor for Governance {
             || info_span!("Governance", id),
             |parent_span| info_span!(parent: parent_span, "Governance", id),
         )
+    }
+
+    fn startup_timeout() -> Option<Duration> {
+        // Boot recovers and re-validates committed contract artifacts,
+        // including bounded recompilation work per schema. There is no
+        // meaningful fixed bound across schemas.
+        None
     }
 
     async fn pre_start(

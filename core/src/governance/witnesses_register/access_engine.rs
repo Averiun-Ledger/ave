@@ -1243,10 +1243,8 @@ impl WitnessesRegister {
                                 .evaluator_response_ok()
                                 .is_some());
                         if ok {
-                            working.actual_new_owner_data = Some((
-                                req.new_owner,
-                                event.gov_version,
-                            ));
+                            working.actual_new_owner_data =
+                                Some((req.new_owner, event.gov_version));
                         }
                     }
                     Some(EventRequest::Confirm(_)) => {

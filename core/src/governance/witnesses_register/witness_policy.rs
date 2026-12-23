@@ -303,30 +303,30 @@ impl WitnessesRegister {
             )
             .await;
 
-        let (create_access, create_gov_version_limit) =
-            if let Some(owner) = owner_ctx.owner
-                && let Some(gov_version) = owner_ctx.gov_version
-            {
-                (
-                    self.has_create_access_for_node_at_version(
-                        &node,
-                        &owner,
-                        &identity.schema_id,
-                        &identity.namespace,
-                        gov_version,
-                    ),
-                    self.create_gov_version_limit_for_node(
-                        &node,
-                        &owner,
-                        &identity.schema_id,
-                        &identity.namespace,
-                        gov_version,
-                    )
-                    .await,
+        let (create_access, create_gov_version_limit) = if let Some(owner) =
+            owner_ctx.owner
+            && let Some(gov_version) = owner_ctx.gov_version
+        {
+            (
+                self.has_create_access_for_node_at_version(
+                    &node,
+                    &owner,
+                    &identity.schema_id,
+                    &identity.namespace,
+                    gov_version,
+                ),
+                self.create_gov_version_limit_for_node(
+                    &node,
+                    &owner,
+                    &identity.schema_id,
+                    &identity.namespace,
+                    gov_version,
                 )
-            } else {
-                (false, GovVersionLimit::None)
-            };
+                .await,
+            )
+        } else {
+            (false, GovVersionLimit::None)
+        };
 
         Ok((
             WitnessStatus {

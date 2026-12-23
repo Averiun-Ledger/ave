@@ -477,6 +477,9 @@ impl CompilerSupport {
             .map_err(pipeline::map_build_error)?;
         let vendor_dir =
             pipeline::vendor_dir_for_build(build_dir, contracts_root);
+        // Source checkouts use the local SDK when present; deployed
+        // builds without it resolve the registry package.
+        let sdk_path_override = ave_build::local_sdk_override();
         let request = ave_build::BuildRequest {
             source: &source,
             manifest_toml: &manifest_toml,
@@ -503,6 +506,7 @@ impl CompilerSupport {
             // Production compilers always build inside the sandbox.
             // Test harnesses clear this flag explicitly.
             sandbox: true,
+            sdk_path_override,
         };
         let wasm = ave_build::build_contract_wasm(build_dir, &request)
             .await
@@ -990,11 +994,12 @@ impl CompilerSupport {
         }
     }
 
-    /// Loads the persisted artifact registered for `contract_name`,
-    /// following the cwasm → wasm fallback chain and refreshing the
-    /// artifact when only the wasm survived. Returns `Ok(None)` when
-    /// there is no usable persisted artifact: the caller falls through
-    /// to its own source of bytes (compiler pool or network fetch).
+    /// Loads the artifact registered for `contract_name`, recompiling
+    /// from the verified WASM and refreshing the precompiled file. A
+    /// persisted `.cwasm` is never deserialized from disk. Returns
+    /// `Ok(None)` when there is no usable persisted artifact: the caller
+    /// falls through to its own source of bytes (compiler pool or
+    /// network fetch).
     /// `expected_toolchain`: `Some` pins the check to that toolchain;
     /// `None` is a deliberate no-op against the persisted record itself
     /// (level 1 of trust).
@@ -1043,7 +1048,7 @@ impl CompilerSupport {
         };
 
         // An anchor authorizes raw wasm even when local metadata was lost.
-        // Metadata only gates a fast cwasm hit and carries cache hygiene.
+        // Metadata gates reuse of persisted bytes and carries cache hygiene.
         if persisted.is_none() && expected_wasm_hash.is_none() {
             return Ok(None);
         }
@@ -1060,12 +1065,6 @@ impl CompilerSupport {
                 &expected_toolchain,
             )
         });
-        let persisted_matches_anchor =
-            persisted.as_ref().is_none_or(|persisted| {
-                expected_wasm_hash.is_none_or(|expected_wasm_hash| {
-                    persisted.wasm_hash == *expected_wasm_hash
-                })
-            });
 
         // Without a ledger anchor, metadata still decides whether these
         // bytes belong to the source requested by a regular compilation.
@@ -1075,73 +1074,11 @@ impl CompilerSupport {
 
         let contract_runtime = Self::contract_runtime(ctx).await?;
 
-        if metadata_matches && persisted_matches_anchor {
-            let persisted = persisted.as_ref().ok_or_else(|| {
-                CompilerError::SerializationError {
-                    context: "persisted contract metadata".to_owned(),
-                    details: "metadata unexpectedly missing".to_owned(),
-                }
-            })?;
-            match pipeline::load_artifact_precompiled(contract_path).await {
-                Ok(precompiled_bytes) => {
-                    let precompiled_hash = pipeline::hash_bytes(
-                        hash,
-                        &precompiled_bytes,
-                        "persisted cwasm artifact",
-                    )?;
-                    if precompiled_hash == persisted.cwasm_hash {
-                        match contract_runtime
-                            .load_precompiled(&precompiled_bytes)
-                        {
-                            Ok(module) => {
-                                match pipeline::validate_module(
-                                    &contract_runtime,
-                                    &module,
-                                    ValueWrapper(initial_value.clone()),
-                                ) {
-                                    Ok(()) => {
-                                        return Ok(Some((
-                                            Arc::new(module),
-                                            persisted.clone(),
-                                            "cwasm_hit",
-                                        )));
-                                    }
-                                    Err(error) => {
-                                        debug!(
-                                            error = %error,
-                                            path = %contract_path.display(),
-                                            "Persisted precompiled contract is invalid, retrying from wasm artifact"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                debug!(
-                                    error = %error,
-                                    path = %contract_path.display(),
-                                    "Persisted precompiled contract can not be deserialized, retrying from wasm artifact"
-                                );
-                            }
-                        }
-                    } else {
-                        debug!(
-                            expected = %persisted.cwasm_hash,
-                            actual = %precompiled_hash,
-                            path = %contract_path.display(),
-                            "Persisted precompiled artifact hash mismatch, retrying from wasm artifact"
-                        );
-                    }
-                }
-                Err(error) => {
-                    debug!(
-                        error = %error,
-                        path = %contract_path.display(),
-                        "Persisted precompiled artifact can not be read, retrying from wasm artifact"
-                    );
-                }
-            }
-        }
-
+        // A persisted `.cwasm` is never deserialized from disk: a hash
+        // stored next to the artifact does not prove provenance, and
+        // `Module::deserialize` requires authenticated bytes. Always
+        // recompile from the verified WASM (the ledger anchor or the
+        // persisted metadata gates which bytes are used).
         match pipeline::load_artifact_wasm(contract_path).await {
             Ok(wasm_bytes) => {
                 let wasm_hash = pipeline::hash_bytes(

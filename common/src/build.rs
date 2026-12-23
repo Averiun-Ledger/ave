@@ -149,6 +149,20 @@ pub fn pin_contract_source(id: &str) -> Option<&'static str> {
     }
 }
 
+/// Appends the centralized local-checkout override to a contract
+/// manifest. Used when a source checkout of an unpublished SDK is
+/// available so builds can resolve it locally without duplicating
+/// manifests or committing personal paths into the public template.
+pub fn contract_manifest_with_sdk_override(
+    manifest: &str,
+    sdk_path: &Path,
+) -> String {
+    let path = escape_toml(&sdk_path.to_string_lossy());
+    format!(
+        "{manifest}\n[patch.crates-io]\nave-contract-sdk = {{ path = \"{path}\" }}\n"
+    )
+}
+
 /// `src/rust` under a rustc sysroot: the root the build config
 /// remaps to `/rustc/<commit>`, so absolute sysroot paths never
 /// shape artifacts. One function so the node pipeline and the
@@ -320,6 +334,22 @@ mod tests {
         );
         assert!(rendered.contains(r#"directory = "/data/ven\"dor""#));
         assert!(rendered.contains(r#"/ro\\ot|/rust|abc123|/data/ven\"dor"#));
+    }
+
+    /// Local SDK override appends a single crates.io patch entry with a
+    /// valid TOML string for the checkout path.
+    #[test]
+    fn sdk_override_patch_escapes_path() {
+        let base = "ave-contract-sdk = \"=0.8.0\"\n";
+        let manifest =
+            contract_manifest_with_sdk_override(base, Path::new("/tmp/sdk\"x"));
+        assert!(manifest.starts_with(base));
+        assert!(manifest.contains("[patch.crates-io]"));
+        assert!(manifest.contains(r#"path = "/tmp/sdk\"x""#));
+        assert_eq!(
+            contract_manifest_with_sdk_override("x", Path::new("/sdk")),
+            "x\n[patch.crates-io]\nave-contract-sdk = { path = \"/sdk\" }\n"
+        );
     }
 
     /// Absolute vendor dir under the root whatever the build depth;

@@ -1012,6 +1012,12 @@ impl Actor for Node {
         )
     }
 
+    fn startup_timeout() -> Option<std::time::Duration> {
+        // Booting every governance can recover and re-validate contract
+        // artifacts; each artifact operation has its own bounded timeout.
+        None
+    }
+
     async fn pre_start(
         &mut self,
         ctx: &mut ave_actors::ActorContext<Self>,

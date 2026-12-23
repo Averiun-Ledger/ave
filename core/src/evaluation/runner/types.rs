@@ -34,6 +34,9 @@ pub enum EvaluateInfo {
         init_state: ValueWrapper,
         state: ValueWrapper,
         payload: ValueWrapper,
+        /// Whether the subject already has a state. Derived from the
+        /// signed `EvaluationReq.sn`: genesis (`sn == 1`) is absent.
+        has_current_state: bool,
     },
     TrackerSchemasTransfer {
         new_owner: PublicKey,

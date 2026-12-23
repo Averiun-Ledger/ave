@@ -16,8 +16,8 @@ use ave_common::{
     schematype::ReservedWords,
 };
 use ave_contract_sdk::runtime::{
-    CompiledModule, ContractRuntime, ExecutionResult, ExecutionStats,
-    RuntimeError,
+    CompiledModule, ContractRuntime, ExecutionFlags, ExecutionResult,
+    ExecutionStats, RuntimeError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -136,9 +136,16 @@ impl Runner {
                 init_state,
                 state,
                 payload,
+                has_current_state,
             } => {
                 Self::execute_fact_not_gov(
-                    ctx, state, init_state, payload, contract, is_owner,
+                    ctx,
+                    state,
+                    init_state,
+                    payload,
+                    contract,
+                    is_owner,
+                    *has_current_state,
                 )
                 .await
             }
@@ -460,6 +467,7 @@ impl Runner {
         init_state: ValueWrapper,
         event: ValueWrapper,
         is_owner: bool,
+        has_current_state: bool,
     ) -> Result<(ExecutionResult, ExecutionStats), RunnerError> {
         #[cfg(any(test, feature = "test"))]
         {
@@ -469,7 +477,7 @@ impl Runner {
                     &state,
                     &init_state,
                     &event,
-                    is_owner,
+                    ExecutionFlags::new(is_owner, has_current_state),
                     Self::test_wall_timeout(),
                 )
                 .map_err(map_runtime_error_to_runner_error);
@@ -485,7 +493,7 @@ impl Runner {
                     &state,
                     &init_state,
                     &event,
-                    is_owner,
+                    ExecutionFlags::new(is_owner, has_current_state),
                     Self::EXECUTION_WALL_TIMEOUT,
                 )
             });
@@ -511,6 +519,7 @@ impl Runner {
         init_state: ValueWrapper,
         payload: ValueWrapper,
         is_owner: bool,
+        has_current_state: bool,
     ) -> Result<RunnerResult, RunnerError> {
         let (result, _stats) = Self::execute_bounded(
             contract_runtime,
@@ -519,6 +528,7 @@ impl Runner {
             init_state,
             payload,
             is_owner,
+            has_current_state,
         )
         .await?;
         Self::map_fact_result(result)
@@ -549,6 +559,7 @@ impl Runner {
         payload: &ValueWrapper,
         contract_name: &str,
         is_owner: bool,
+        has_current_state: bool,
     ) -> Result<RunnerResult, RunnerError> {
         let Some(contract_runtime) = ctx
             .system()
@@ -583,6 +594,7 @@ impl Runner {
             init_state.clone(),
             payload.clone(),
             is_owner,
+            has_current_state,
         )
         .await?;
 
@@ -1657,14 +1669,14 @@ fn map_runtime_error_to_runner_error(error: RuntimeError) -> RunnerError {
             operation: "create engine",
             details,
         },
-        // Resource limits whose ceiling derives from this machine's spec
-        // (memory, instantiation): another evaluator with more capacity may
-        // succeed, so the node casts no verdict instead of calling the
-        // request invalid.
+        // Remaining instantiation failures are deterministic for the
+        // same validated artifact (bad structure, a trapping `start`
+        // function, fixed store limits): they are contract verdicts, not
+        // node unavailability. Local memory/table ceilings are reported
+        // separately as `ResourceLimit` above.
         RuntimeError::InstantiationFailed(details) => {
-            RunnerError::ResourceLimit {
-                operation: "instantiate",
-                details,
+            RunnerError::ContractFailed {
+                details: format!("instantiate contract: {details}"),
             }
         }
         RuntimeError::MemoryAllocationFailed(details) => {
@@ -1723,10 +1735,26 @@ fn map_runtime_error_to_runner_error(error: RuntimeError) -> RunnerError {
         }
         // Deterministic (same fuel budget on every node): a verdict
         // on the contract, never an Unavailable for this node.
-        RuntimeError::OutOfFuel { consumed } => RunnerError::ContractFailed {
+        RuntimeError::OutOfFuel { stats } => RunnerError::ContractFailed {
             details: format!(
-                "contract ran out of fuel after consuming {consumed} units"
+                "contract ran out of fuel after consuming {} units",
+                stats.fuel_consumed
             ),
+        },
+        // A local ceiling (memory, table, stack or allocation) may be
+        // larger on another evaluator: this node steps down instead of
+        // voting against the contract.
+        RuntimeError::ResourceLimit { resource, details } => {
+            RunnerError::ResourceLimit {
+                operation: "contract execution",
+                details: format!("{resource} limit: {details}"),
+            }
+        }
+        // Custom limits outside the WASM32 ABI are a local configuration
+        // error, never a contract verdict.
+        RuntimeError::InvalidLimits(details) => RunnerError::WasmError {
+            operation: "validate wasm limits",
+            details,
         },
         // Wall-clock, not fuel: a slower machine hits this while a
         // faster one completes, so the node steps down (unavailable)
@@ -1894,7 +1922,7 @@ mod tests {
             (import "env" "read_bytes" (func (param i32 i32 i32)))
             (import "env" "write_bytes" (func (param i32 i32 i32)))
             (memory (export "memory") 64)
-            (func (export "main_function") (param i32 i32 i32 i32) (result i32)
+            (func (export "main_function") (param i32 i32 i32 i32 i32) (result i32)
                 (local $buf i32)
                 (local.set $buf (call 1 (i32.const 1048576)))
                 (loop $again
@@ -1920,6 +1948,7 @@ mod tests {
             null.clone(),
             null.clone(),
             false,
+            true,
         )
         .await
         {
@@ -1931,5 +1960,63 @@ mod tests {
             matches!(err, RunnerError::ResourceLimit { .. }),
             "deadline must be ResourceLimit (Unavailable), never a vote: {err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod resource_mapping_tests {
+    use ave_contract_sdk::runtime::{
+        ExecutionStats, ResourceKind, RuntimeError,
+    };
+
+    use super::{RunnerError, map_runtime_error_to_runner_error};
+
+    #[test]
+    fn local_resource_limit_is_unavailable_not_a_verdict() {
+        let err =
+            map_runtime_error_to_runner_error(RuntimeError::ResourceLimit {
+                resource: ResourceKind::Memory,
+                details: "memory growth denied".to_owned(),
+            });
+        assert!(matches!(err, RunnerError::ResourceLimit { .. }));
+    }
+
+    #[test]
+    fn out_of_fuel_is_a_deterministic_contract_failure() {
+        let stats = ExecutionStats {
+            fuel_consumed: 123,
+            memory_bytes: 0,
+            fuel_exhausted: true,
+        };
+        let err = map_runtime_error_to_runner_error(RuntimeError::OutOfFuel {
+            stats,
+        });
+        match err {
+            RunnerError::ContractFailed { details } => {
+                assert!(details.contains("123"))
+            }
+            other => panic!("expected ContractFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_limits_are_a_local_configuration_error() {
+        let err = map_runtime_error_to_runner_error(
+            RuntimeError::InvalidLimits("too large".to_owned()),
+        );
+        assert!(matches!(err, RunnerError::WasmError { .. }));
+    }
+
+    #[test]
+    fn deterministic_instantiation_failure_is_a_contract_failure() {
+        let err = map_runtime_error_to_runner_error(
+            RuntimeError::InstantiationFailed("start trapped".to_owned()),
+        );
+        match err {
+            RunnerError::ContractFailed { details } => {
+                assert!(details.contains("start trapped"))
+            }
+            other => panic!("expected ContractFailed, got {other:?}"),
+        }
     }
 }

@@ -139,6 +139,32 @@ pub struct BuildRequest<'a> {
     /// it so suites never depend on namespace support. Ignored
     /// outside Linux, where only the environment scrub applies.
     pub sandbox: bool,
+    /// Optional local SDK checkout (unpublished development source).
+    /// When set, a single `[patch.crates-io]` entry is appended to the
+    /// rendered manifest; deployed builds without a checkout resolve
+    /// the registry package from the public template.
+    pub sdk_path_override: Option<PathBuf>,
+}
+
+/// Centralized local SDK resolver for source checkouts.
+///
+/// Prefers `AVE_CONTRACT_SDK_PATH` and otherwise detects a sibling
+/// `ave-contract-sdk` checkout next to the workspace. This lets builds
+/// against an unpublished SDK version use the local source without
+/// duplicating manifests or baking personal paths into the public
+/// template. Deployments without either fall back to the registry
+/// requirement in the template.
+pub fn local_sdk_override() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("AVE_CONTRACT_SDK_PATH")
+        .filter(|path| !path.is_empty())
+    {
+        return Some(PathBuf::from(path));
+    }
+    // Development convenience: sibling checkout next to this workspace.
+    let workspace_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+    let candidate = workspace_root.join("ave-contract-sdk");
+    (candidate.join("Cargo.toml").is_file()).then_some(candidate)
 }
 
 /// Build children run with a scrubbed environment so contract build
@@ -473,12 +499,19 @@ pub async fn prepare_project(
     }
 
     let cargo = contract_path.join("Cargo.toml");
-    fs::write(&cargo, request.manifest_toml)
-        .await
-        .map_err(|e| BuildError::FileWriteFailed {
+    let manifest = match &request.sdk_path_override {
+        Some(path) => ave_common::build::contract_manifest_with_sdk_override(
+            request.manifest_toml,
+            path,
+        ),
+        None => request.manifest_toml.to_owned(),
+    };
+    fs::write(&cargo, manifest).await.map_err(|e| {
+        BuildError::FileWriteFailed {
             path: cargo.to_string_lossy().to_string(),
             details: e.to_string(),
-        })?;
+        }
+    })?;
 
     let lib_rs = contract_path.join("src").join("lib.rs");
     fs::write(&lib_rs, request.source).await.map_err(|e| {

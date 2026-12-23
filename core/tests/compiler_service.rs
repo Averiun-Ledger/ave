@@ -49,12 +49,14 @@ pub unsafe fn main_function(
     init_state_ptr: i32,
     event_ptr: i32,
     is_owner: i32,
+    has_current_state: i32,
 ) -> u32 {
     sdk::execute_contract(
         state_ptr,
         init_state_ptr,
         event_ptr,
         is_owner,
+        has_current_state,
         contract_logic,
     )
 }
@@ -101,12 +103,14 @@ pub unsafe fn main_function(
     init_state_ptr: i32,
     event_ptr: i32,
     is_owner: i32,
+    has_current_state: i32,
 ) -> u32 {
     sdk::execute_contract(
         state_ptr,
         init_state_ptr,
         event_ptr,
         is_owner,
+        has_current_state,
         contract_logic,
     )
 }
@@ -261,6 +265,7 @@ async fn local_build_wasm_with_toolchain(
         timeout: None,
         kill_process_group: false,
         sandbox,
+        sdk_path_override: ave_build::local_sdk_override(),
     };
     ave_build::build_contract_wasm(build_dir, &request)
         .await
@@ -504,12 +509,14 @@ pub unsafe fn main_function(
     init_state_ptr: i32,
     event_ptr: i32,
     is_owner: i32,
+    has_current_state: i32,
 ) -> u32 {
     sdk::execute_contract(
         state_ptr,
         init_state_ptr,
         event_ptr,
         is_owner,
+        has_current_state,
         contract_logic,
     )
 }
@@ -635,12 +642,14 @@ pub unsafe fn main_function(
     init_state_ptr: i32,
     event_ptr: i32,
     is_owner: i32,
+    has_current_state: i32,
 ) -> u32 {
     sdk::execute_contract(
         state_ptr,
         init_state_ptr,
         event_ptr,
         is_owner,
+        has_current_state,
         contract_logic,
     )
 }
@@ -665,6 +674,70 @@ fn contract_logic(
     contract_result.state.four = data;
 }
 "#;
+
+/// Direct real-Rust roundtrip: cargo build → ContractRuntime::compile →
+/// validate → execute, without the gRPC pool or governance. Uses the
+/// canonical base64 fixture and the same `ave-build` procedure as the
+/// node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn real_rust_contract_build_validate_execute() {
+    use ave_common::ValueWrapper;
+    use ave_contract_sdk::runtime::{ContractRuntime, ExecutionFlags};
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("failed to create build tempdir");
+    let build_dir = root.path().join("contracts").join("real-roundtrip");
+    let wasm = local_build_wasm(
+        ave_core::test_contracts::EXAMPLE_CONTRACT,
+        &build_dir,
+        root.path(),
+    )
+    .await;
+
+    let runtime = ContractRuntime::new(None).expect("runtime must build");
+    let (module, _) =
+        runtime.compile(&wasm).expect("built wasm must precompile");
+
+    let initial = ValueWrapper(json!({"one":1,"two":2,"three":3}));
+    runtime
+        .validate_with_deadline(&module, &initial, Duration::from_secs(60))
+        .expect("initial state must validate");
+
+    let event = ValueWrapper(json!({"ModOne":{"data":100}}));
+    let (result, stats) = runtime
+        .execute(
+            &module,
+            &initial,
+            &initial,
+            &event,
+            ExecutionFlags::new(false, true),
+        )
+        .expect("accepted event must execute");
+    assert!(result.success, "event must be accepted: {:?}", result.error);
+    assert_eq!(result.final_state.0, json!({"one":100,"two":2,"three":3}));
+    assert!(!stats.fuel_exhausted);
+
+    let current = ValueWrapper(result.final_state.0.clone());
+    let event = ValueWrapper(json!({"ModThree":{"data":50}}));
+    let (result, _) = runtime
+        .execute(
+            &module,
+            &current,
+            &initial,
+            &event,
+            ExecutionFlags::new(false, true),
+        )
+        .expect("rejected event must still execute");
+    assert!(!result.success);
+    assert!(
+        result
+            .error
+            .contains("Can not change three value, 50 is a invalid value"),
+        "rejection reason must survive, got: {}",
+        result.error
+    );
+}
 
 /// Pool/local build parity: the same source compiled through the gRPC
 /// server and through a direct in-process `pipeline::build_wasm` call
@@ -811,58 +884,82 @@ fn copy_dir_tree(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
-/// Real vendored dep set for the frozen lockfile, generated once per
+/// Vendored dependency set and matching lockfile, generated once per
 /// test process with the system cargo. Content-identical for every
-/// consumer; only the planting path differs.
-async fn shared_vendor_dir() -> std::path::PathBuf {
-    static VENDOR: OnceCell<TempDir> = OnceCell::const_new();
-    let root = VENDOR
-        .get_or_init(|| async {
-            tempfile::tempdir().expect("failed to create vendor tempdir")
-        })
-        .await;
-    let probe = root.path().join("vendor");
-    if !probe.exists() {
-        let project = root.path().join("project");
-        std::fs::create_dir_all(project.join("src"))
-            .expect("create vendor project");
-        std::fs::write(project.join("src").join("lib.rs"), "")
-            .expect("write vendor stub source");
-        std::fs::write(
-            project.join("Cargo.toml"),
-            pipeline::compilation_toml(),
-        )
-        .expect("write vendor manifest");
-        let frozen = ave_common::build::pin_lockfile(
-            ave_common::governance::DEFAULT_PIN,
-        )
-        .expect("frozen lockfile for the active pin");
-        std::fs::write(project.join("Cargo.lock"), frozen.content)
-            .expect("write vendor lockfile");
-        let output = std::process::Command::new("cargo")
-            .arg("vendor")
-            .arg("--manifest-path")
-            .arg(project.join("Cargo.toml"))
-            .arg(&probe)
-            .output()
-            .expect("cargo vendor should run");
-        assert!(
-            output.status.success(),
-            "cargo vendor should succeed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    probe
+/// consumer; only the planting path differs. When a local SDK checkout
+/// is configured, the manifest and lockfile include the same
+/// `[patch.crates-io]` override the build uses.
+struct SharedVendor {
+    dir: std::path::PathBuf,
+    lockfile: String,
+    _root: TempDir,
 }
 
-/// Production offline build through the shared procedure: frozen
-/// lockfile, vendored sources, pinned toolchain. No sandbox: suites
-/// never depend on namespace support, and the remap under test is
-/// config-level so it applies either way.
+async fn shared_vendor() -> &'static SharedVendor {
+    static VENDOR: OnceCell<SharedVendor> = OnceCell::const_new();
+    VENDOR
+        .get_or_init(|| async {
+            let root =
+                tempfile::tempdir().expect("failed to create vendor tempdir");
+            let project = root.path().join("project");
+            std::fs::create_dir_all(project.join("src"))
+                .expect("create vendor project");
+            std::fs::write(project.join("src").join("lib.rs"), "")
+                .expect("write vendor stub source");
+            let sdk_override = ave_build::local_sdk_override();
+            let manifest_toml = pipeline::compilation_toml();
+            let manifest = match &sdk_override {
+                Some(path) => {
+                    ave_common::build::contract_manifest_with_sdk_override(
+                        &manifest_toml,
+                        path,
+                    )
+                }
+                None => manifest_toml,
+            };
+            std::fs::write(project.join("Cargo.toml"), manifest)
+                .expect("write vendor manifest");
+            if sdk_override.is_none() {
+                let frozen = ave_common::build::pin_lockfile(
+                    ave_common::governance::DEFAULT_PIN,
+                )
+                .expect("frozen lockfile for the active pin");
+                std::fs::write(project.join("Cargo.lock"), frozen.content)
+                    .expect("write vendor lockfile");
+            }
+            let probe = root.path().join("vendor");
+            let output = std::process::Command::new("cargo")
+                .arg("vendor")
+                .arg("--manifest-path")
+                .arg(project.join("Cargo.toml"))
+                .arg(&probe)
+                .output()
+                .expect("cargo vendor should run");
+            assert!(
+                output.status.success(),
+                "cargo vendor should succeed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let lockfile = std::fs::read_to_string(project.join("Cargo.lock"))
+                .expect("vendor lockfile must exist");
+            SharedVendor {
+                dir: probe,
+                lockfile,
+                _root: root,
+            }
+        })
+        .await
+}
+
+/// Offline build through the shared procedure with the same lockfile
+/// and local override the vendor set was generated with. No sandbox:
+/// suites never depend on namespace support, and the remap under test
+/// is config-level so it applies either way.
 async fn local_build_wasm_vendored(
     source: &str,
     build_dir: &std::path::Path,
     root: &std::path::Path,
+    lockfile: &str,
 ) -> Vec<u8> {
     use ave_contract_sdk::runtime::CONTRACT_CARGO_CONFIG;
     let decoded =
@@ -870,16 +967,13 @@ async fn local_build_wasm_vendored(
     let (rust_src, rustc_commit) =
         ave_build::query_sysroot("1.95.0").await.expect("sysroot");
     let manifest_toml = pipeline::compilation_toml();
-    let frozen =
-        ave_common::build::pin_lockfile(ave_common::governance::DEFAULT_PIN)
-            .expect("frozen lockfile for the active pin");
     let vendor_dir = ave_common::build::absolute_vendor_dir(build_dir, root);
     assert!(vendor_dir.is_some(), "vendor dir must resolve");
     let request = ave_build::BuildRequest {
         source: &decoded,
         manifest_toml: &manifest_toml,
         config_template: CONTRACT_CARGO_CONFIG,
-        lockfile: Some(frozen.content),
+        lockfile: Some(lockfile),
         target_dir: std::path::PathBuf::from(".build-target"),
         vendor_dir,
         cargo_home: root.join(".cargo-home"),
@@ -892,6 +986,7 @@ async fn local_build_wasm_vendored(
         timeout: None,
         kill_process_group: false,
         sandbox: false,
+        sdk_path_override: ave_build::local_sdk_override(),
     };
     ave_build::build_contract_wasm(build_dir, &request)
         .await
@@ -909,19 +1004,30 @@ async fn local_build_wasm_vendored(
 #[serial]
 async fn vendored_build_is_byte_identical_across_contract_roots() {
     let source = source_b64(CONTRACT_D);
-    let vendor_src = shared_vendor_dir().await;
+    let vendor = shared_vendor().await;
+    let vendor_src = &vendor.dir;
 
     let root_a = tempfile::tempdir().expect("failed to create tempdir A");
     let root_b = tempfile::tempdir().expect("failed to create tempdir B");
-    copy_dir_tree(&vendor_src, &root_a.path().join("vendor"));
-    copy_dir_tree(&vendor_src, &root_b.path().join("vendor"));
+    copy_dir_tree(vendor_src, &root_a.path().join("vendor"));
+    copy_dir_tree(vendor_src, &root_b.path().join("vendor"));
     let build_a = root_a.path().join("contracts").join("parity");
     let build_b = root_b.path().join("contracts").join("parity");
 
-    let wasm_a =
-        local_build_wasm_vendored(&source, &build_a, root_a.path()).await;
-    let wasm_b =
-        local_build_wasm_vendored(&source, &build_b, root_b.path()).await;
+    let wasm_a = local_build_wasm_vendored(
+        &source,
+        &build_a,
+        root_a.path(),
+        &vendor.lockfile,
+    )
+    .await;
+    let wasm_b = local_build_wasm_vendored(
+        &source,
+        &build_b,
+        root_b.path(),
+        &vendor.lockfile,
+    )
+    .await;
 
     assert_eq!(
         wasm_a, wasm_b,
@@ -987,6 +1093,7 @@ pub unsafe fn main_function(
     init_state_ptr: i32,
     event_ptr: i32,
     is_owner: i32,
+    has_current_state: i32,
 ) -> u32 {
     let _ = STOLEN.len();
     sdk::execute_contract(
@@ -994,6 +1101,7 @@ pub unsafe fn main_function(
         init_state_ptr,
         event_ptr,
         is_owner,
+        has_current_state,
         contract_logic,
     )
 }
@@ -1052,6 +1160,7 @@ async fn try_local_build_wasm(
         timeout: None,
         kill_process_group: false,
         sandbox,
+        sdk_path_override: ave_build::local_sdk_override(),
     };
     ave_build::build_contract_wasm(build_dir, &request)
         .await
@@ -1143,6 +1252,7 @@ pub unsafe fn main_function(
     init_state_ptr: i32,
     event_ptr: i32,
     is_owner: i32,
+    has_current_state: i32,
 ) -> u32 {{
     let _ = LEAK.len();
     sdk::execute_contract(
@@ -1150,6 +1260,7 @@ pub unsafe fn main_function(
         init_state_ptr,
         event_ptr,
         is_owner,
+        has_current_state,
         contract_logic,
     )
 }}
