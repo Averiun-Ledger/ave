@@ -49,14 +49,15 @@ fn seed_dir() -> PathBuf {
     ))
 }
 
-fn seed_config() -> Value {
+fn seed_config() -> (Value, String) {
     let path = std::env::var("AVE_SEED_CONFIG").expect(
         "AVE_SEED_CONFIG must point at the seed config (run ave-ledger-verify/scripts/seed-ledger-db.sh)",
     );
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("can not read seed config {path}: {e}"));
-    serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("invalid seed config {path}: {e}"))
+    let value: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("invalid seed config {path}: {e}"));
+    (value, text)
 }
 
 fn on(config: &Value, scenario: &str) -> bool {
@@ -314,7 +315,9 @@ fn protocols_of(event: &RequestEventDB) -> (&'static str, bool) {
 #[ignore = "forensic seed only: run ave-ledger-verify/scripts/seed-ledger-db.sh"]
 async fn seed_ledger_db() {
     let root = seed_dir();
-    let config = seed_config();
+    let (config, config_text) = seed_config();
+    let seed_fingerprint =
+        ave_core::seed_fingerprint::seed_fingerprint(&config_text);
     assert!(root.is_dir(), "seed dir {} does not exist", root.display());
     if on(&config, "tracker_opaque") {
         assert!(
@@ -2055,6 +2058,8 @@ async fn seed_ledger_db() {
         "sns": records_json(&gov3_records),
     }));
     let manifest = serde_json::json!({
+        "seed_fingerprint_schema": ave_core::seed_fingerprint::SEED_FINGERPRINT_SCHEMA,
+        "seed_fingerprint": seed_fingerprint,
         "password": PASSWORD,
         "nodes": [
             {"name": "node0", "db": "node0"},

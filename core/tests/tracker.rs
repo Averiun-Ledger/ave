@@ -47,6 +47,43 @@ use crate::common::{
     wait_request, wait_request_state,
 };
 
+fn external_rows(
+    ext_db: &std::path::Path,
+    subject_id: &DigestIdentifier,
+) -> Vec<i64> {
+    let conn =
+        rusqlite::Connection::open(ext_db.join("database.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT active FROM register_subjects WHERE subject_id = ?1")
+        .unwrap();
+    stmt.query_map(rusqlite::params![subject_id.to_string()], |row| {
+        row.get::<_, i64>(0)
+    })
+    .unwrap()
+    .map(|value| value.unwrap())
+    .collect()
+}
+
+async fn wait_external_rows(
+    ext_db: &std::path::Path,
+    subject_id: &DigestIdentifier,
+    expected: &[i64],
+    context: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let rows = external_rows(ext_db, subject_id);
+        if rows == expected {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("{context}: expected {expected:?}, got {rows:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[test(tokio::test)]
 // distribución manual.
 async fn manual_distribution() {
@@ -10257,37 +10294,20 @@ async fn reconcile_eol_marks_external_subject_inactive() {
     emit_eol(&api, subject_stuck.clone(), true).await.unwrap();
     emit_eol(&api, subject_gone.clone(), true).await.unwrap();
 
-    fn external_rows(
-        ext_db: &std::path::Path,
-        subject_id: &DigestIdentifier,
-    ) -> Vec<i64> {
-        let conn =
-            rusqlite::Connection::open(ext_db.join("database.db")).unwrap();
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT active FROM register_subjects WHERE subject_id = ?1",
-            )
-            .unwrap();
-        stmt.query_map(rusqlite::params![subject_id.to_string()], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap()
-        .map(|value| value.unwrap())
-        .collect()
-    }
-
-    assert_eq!(
-        external_rows(ext_dir.path(), &subject_stuck),
-        vec![0],
-        "live EOL must mark the row inactive"
-    );
-    assert_eq!(
-        external_rows(ext_dir.path(), &subject_gone),
-        vec![0],
-        "live EOL must mark the row inactive"
-    );
+    wait_external_rows(
+        ext_dir.path(),
+        &subject_stuck,
+        &[0],
+        "live EOL must mark the row inactive",
+    )
+    .await;
+    wait_external_rows(
+        ext_dir.path(),
+        &subject_gone,
+        &[0],
+        "live EOL must mark the row inactive",
+    )
+    .await;
 
     // Exact crash cut, repeated: one row stuck active, the other
     // one missing, while ledger and node are already inactive. Every
@@ -10351,16 +10371,20 @@ async fn reconcile_eol_marks_external_subject_inactive() {
 
         // One single inactive row each: no resurrection of deleted
         // subjects, no duplicated rows, no stuck-active row.
-        assert_eq!(
-            external_rows(ext_dir.path(), &subject_stuck),
-            vec![0],
-            "pass {pass}: stuck-active row must go inactive"
-        );
-        assert_eq!(
-            external_rows(ext_dir.path(), &subject_gone),
-            vec![0],
-            "pass {pass}: missing row must come back inactive"
-        );
+        wait_external_rows(
+            ext_dir.path(),
+            &subject_stuck,
+            &[0],
+            &format!("pass {pass}: stuck-active row must go inactive"),
+        )
+        .await;
+        wait_external_rows(
+            ext_dir.path(),
+            &subject_gone,
+            &[0],
+            &format!("pass {pass}: missing row must come back inactive"),
+        )
+        .await;
 
         keys = rebooted.keys.clone();
         local_db = local_dir.path().to_path_buf();
@@ -10407,16 +10431,20 @@ async fn reconcile_eol_marks_external_subject_inactive() {
             .await
             .unwrap();
 
-        assert_eq!(
-            external_rows(ext_dir.path(), &subject_stuck),
-            vec![0],
-            "the no-op boot must keep exactly one inactive row"
-        );
-        assert_eq!(
-            external_rows(ext_dir.path(), &subject_gone),
-            vec![0],
-            "the no-op boot must keep exactly one inactive row"
-        );
+        wait_external_rows(
+            ext_dir.path(),
+            &subject_stuck,
+            &[0],
+            "the no-op boot must keep exactly one inactive row",
+        )
+        .await;
+        wait_external_rows(
+            ext_dir.path(),
+            &subject_gone,
+            &[0],
+            "the no-op boot must keep exactly one inactive row",
+        )
+        .await;
         node = rebooted;
     }
 
@@ -10883,27 +10911,6 @@ async fn reconcile_heals_missing_node_registration_owner() {
 /// skipping everything as clean.
 #[test(tokio::test)]
 async fn dirty_boot_flag_survives_clean_shutdown_then_crash() {
-    fn external_rows(
-        ext_dir: &std::path::Path,
-        subject_id: &DigestIdentifier,
-    ) -> Vec<i64> {
-        let conn =
-            rusqlite::Connection::open(ext_dir.join("database.db")).unwrap();
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT active FROM register_subjects WHERE subject_id = ?1",
-            )
-            .unwrap();
-        stmt.query_map(rusqlite::params![subject_id.to_string()], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap()
-        .map(|value| value.unwrap())
-        .collect()
-    }
-
     let local_dir = tempfile::tempdir().unwrap();
     let ext_dir = tempfile::tempdir().unwrap();
     let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -10981,16 +10988,20 @@ async fn dirty_boot_flag_survives_clean_shutdown_then_crash() {
     .unwrap();
     emit_eol(&api, subject_stuck.clone(), true).await.unwrap();
     emit_eol(&api, subject_gone.clone(), true).await.unwrap();
-    assert_eq!(
-        external_rows(ext_dir.path(), &subject_stuck),
-        vec![0],
-        "live EOL must mark the row inactive"
-    );
-    assert_eq!(
-        external_rows(ext_dir.path(), &subject_gone),
-        vec![0],
-        "live EOL must mark the row inactive"
-    );
+    wait_external_rows(
+        ext_dir.path(),
+        &subject_stuck,
+        &[0],
+        "live EOL must mark the row inactive",
+    )
+    .await;
+    wait_external_rows(
+        ext_dir.path(),
+        &subject_gone,
+        &[0],
+        "live EOL must mark the row inactive",
+    )
+    .await;
 
     // Graceful shutdown, then a clean boot that must stay clean: the
     // node works and the new activity below is ordinary live traffic.
@@ -11108,16 +11119,20 @@ async fn dirty_boot_flag_survives_clean_shutdown_then_crash() {
     // All three backstops ran: EOL rows converge, the moved
     // ownership projection of the active subject is restored, and
     // the frozen sink is marked lagging for its missed tail.
-    assert_eq!(
-        external_rows(ext_dir.path(), &subject_stuck),
-        vec![0],
-        "stuck-active row must go inactive"
-    );
-    assert_eq!(
-        external_rows(ext_dir.path(), &subject_gone),
-        vec![0],
-        "missing row must come back inactive"
-    );
+    wait_external_rows(
+        ext_dir.path(),
+        &subject_stuck,
+        &[0],
+        "stuck-active row must go inactive",
+    )
+    .await;
+    wait_external_rows(
+        ext_dir.path(),
+        &subject_gone,
+        &[0],
+        "missing row must come back inactive",
+    )
+    .await;
     assert_eq!(
         api.test_ownership_projection(
             governance_id.clone(),

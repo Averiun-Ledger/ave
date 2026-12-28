@@ -62,6 +62,21 @@ Recorded as `FrozenLockfile { version: 1, .. }` with provenance in
 | `contract-vN.Cargo.lock` | same dependency versions on every machine and date | drift as registries publish |
 | registry `lock_hash` | the file is the registered one | silent swaps |
 
+## Update lifecycle (pre-release vs release)
+
+- **Pre-release (no `pins/RELEASE`)**: `contract-v1.Cargo.lock` and
+  `contract.rs` are refreshed in place; no `contract-v2` or `-rN`
+  revisions are created for unpublished code. See
+  `ave-tools/ave-pin/UPDATING.md` for the full flow and checks.
+- **Release**: create `ave-tools/ave-pin/pins/RELEASE`; pins, lockfile
+  and source become immutable.
+- **Additive v2**: new pin with `new-pin`, new registry entry (never
+  edit old ones), `contract-vN.Cargo.lock` plus a new arm in
+  `pin_lockfile()` if dependencies change, new `source_version` if the
+  source changes, and `superseded_by` in the old `pin.json`. Audit skips
+  live comparisons/rebuilds for superseded pins but validates their
+  internal coherence.
+
 ## Change matrix (dev phase: what to touch when)
 
 | You change | Touch | How you know |

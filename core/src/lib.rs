@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod model;
 pub mod node;
 pub mod request;
+pub mod seed_fingerprint;
 pub mod sink;
 pub mod subject;
 pub mod system;

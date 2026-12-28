@@ -69,10 +69,10 @@ static PIN_REGISTRY: &[PinRecord] = &[
         id: PIN_IDS[0],
         info: ToolchainInfo {
             rustc_version: "1.95.0",
-            cargo_config_hash: "57a844b9184a0930bb77c840b5f3104a3db07357d48551bb96851e04170265a2",
+            cargo_config_hash: "c3c7a327be8905fd527a34e27c4e0ee44f4023e1517cf5cb1d190dfac36cc7d4",
             sdk_version: "0.8.0",
             lock_hash: "dcabf1637fa121329e54ed954139cd4bb70f903c71fe89b526e24adae66a8ee2",
-            builder_image: "averiun/ave-tools@sha256:00401caa6f1e220153229eda04a6a537c8f3db5f2b2af9349f96ac1e3333dcbc",
+            builder_image: "",
             cargo_bins: &[
                 (
                     "amd64",
@@ -91,10 +91,10 @@ static PIN_REGISTRY: &[PinRecord] = &[
         id: PIN_IDS[1],
         info: ToolchainInfo {
             rustc_version: "1.98.1",
-            cargo_config_hash: "57a844b9184a0930bb77c840b5f3104a3db07357d48551bb96851e04170265a2",
+            cargo_config_hash: "c3c7a327be8905fd527a34e27c4e0ee44f4023e1517cf5cb1d190dfac36cc7d4",
             sdk_version: "0.8.0",
             lock_hash: "dcabf1637fa121329e54ed954139cd4bb70f903c71fe89b526e24adae66a8ee2",
-            builder_image: "averiun/ave-tools@sha256:00401caa6f1e220153229eda04a6a537c8f3db5f2b2af9349f96ac1e3333dcbc",
+            builder_image: "",
             cargo_bins: &[
                 (
                     "amd64",
