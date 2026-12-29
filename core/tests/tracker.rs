@@ -51,8 +51,7 @@ fn external_rows(
     ext_db: &std::path::Path,
     subject_id: &DigestIdentifier,
 ) -> Vec<i64> {
-    let conn =
-        rusqlite::Connection::open(ext_db.join("database.db")).unwrap();
+    let conn = rusqlite::Connection::open(ext_db.join("database.db")).unwrap();
     conn.busy_timeout(Duration::from_secs(5)).unwrap();
     let mut stmt = conn
         .prepare("SELECT active FROM register_subjects WHERE subject_id = ?1")

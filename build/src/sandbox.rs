@@ -346,13 +346,8 @@ pub async fn prepare(
             push(path, false);
         }
     }
-    // The build toolchain locates itself through `/proc/self/exe`,
-    // which a fresh instance can not always provide here, so the
-    // host table is bound instead (no read-only remount: the kernel
-    // rejects it for this filesystem and already enforces per-file
-    // permissions). Secrets never travel in arguments or in the
-    // scrubbed build environment, and the mirror hides everything else.
-    push(PathBuf::from("/proc"), true);
+    // `/proc` is mounted fresh inside the child's PID namespace; the
+    // host process table is never exposed to the sandbox.
     // Absolute `path = "..."` dependencies in the contract manifest
     // (e.g. the SDK) live outside the build directory: mirror them
     // read-only, following relative path deps transitively. Generated
@@ -772,8 +767,10 @@ fn sandbox_child(spec: &Spec) -> io::Result<()> {
     const OLD: &CStr = c"/old";
     const DENY: &[u8] = b"deny";
 
-    let mut flags =
-        libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWUTS;
+    let mut flags = libc::CLONE_NEWUSER
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWPID;
     if spec.isolated_net {
         flags |= libc::CLONE_NEWNET;
     }
@@ -791,6 +788,55 @@ fn sandbox_child(spec: &Spec) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("write uid_map: {e}")))?;
     write_file(GID_MAP, &spec.gid_map)
         .map_err(|e| io::Error::new(e.kind(), format!("write gid_map: {e}")))?;
+    // Enter the new PID namespace as PID 1 while the original child waits
+    // and forwards the final exit status to the caller.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("fork into pid namespace: {e}"),
+        ));
+    }
+    if child > 0 {
+        // The reaper never executes a program: drop inherited pipe and
+        // error descriptors so the parent observes the spawn immediately.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            for fd in 3..1024 {
+                libc::close(fd);
+            }
+        }
+        let mut status = 0;
+        loop {
+            let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+            if waited < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                unsafe { libc::_exit(1) };
+            }
+            break;
+        }
+        let code = if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else if libc::WIFSIGNALED(status) {
+            128 + libc::WTERMSIG(status)
+        } else {
+            1
+        };
+        unsafe { libc::_exit(code) };
+    }
+    // PID 1 inside the new namespace: mount setup, pivot, and exec continue here.
+    // If the reaper parent dies unexpectedly, take the whole namespace down.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("set parent-death signal: {e}"),
+        ));
+    }
     // Private mounts: nothing below escapes to the host.
     do_mount(
         NONE,
@@ -909,6 +955,16 @@ fn sandbox_child(spec: &Spec) -> io::Result<()> {
         let e = io::Error::last_os_error();
         return Err(io::Error::new(e.kind(), format!("detach old root: {e}")));
     }
+    const PROC: &CStr = c"/proc";
+    const PROC_FS: &CStr = c"proc";
+    do_mount(
+        PROC_FS,
+        PROC,
+        Some(PROC_FS),
+        (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
+        None,
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("mount proc: {e}")))?;
     // Enter the build directory here, not only through the caller's
     // `current_dir`: that one runs before the pivot at the latest,
     // leaving the child with a detached working directory whose path
