@@ -35,7 +35,6 @@ cp <sdk>/src/runtime/contract_Cargo.toml /tmp/lockgen/Cargo.toml
 echo '// placeholder' > /tmp/lockgen/src/lib.rs
 cargo generate-lockfile --manifest-path /tmp/lockgen/Cargo.toml
 # → 32 packages, cargo 1.99.0; stored as common/pins/contract-v1.Cargo.lock
-# Latest refresh: serde 1.0.230 replaces yanked 1.0.229, same template.
 ```
 
 Recorded as `FrozenLockfile { version: 1, .. }` with provenance in
@@ -68,6 +67,12 @@ Recorded as `FrozenLockfile { version: 1, .. }` with provenance in
   `contract.rs` are refreshed in place; no `contract-v2` or `-rN`
   revisions are created for unpublished code. See
   `ave-tools/ave-pin/UPDATING.md` for the full flow and checks.
+- **Attestations**: there is no quorum option/field. Development measures
+  AMD64 only and leaves ARM64 attestations pending (never complete);
+  before production both AMD64 and ARM64 must pass with signed
+  attestations from distinct signers, and if either fails it does not go
+  to production. `refresh` preserves attestations only when every
+  measured field and both signatures still match.
 - **Release**: create `ave-tools/ave-pin/pins/RELEASE`; pins, lockfile
   and source become immutable.
 - **Additive v2**: new pin with `new-pin`, new registry entry (never
@@ -88,7 +93,7 @@ Recorded as `FrozenLockfile { version: 1, .. }` with provenance in
 | Rust toolchain for a pin | `ave-pin register --toolchain` (new hash) | `audit --rebuild` FAIL |
 | Reproducible cargo binary (new backport) | blake3 per arch in the registry `cargo_bins` (`register` copies them into `pin.json`); production nodes use the fixed `PINNED_CARGO_BIN` (`/usr/local/bin/cargo-ave-pinned`, test builds may override via `Config::cargo_bin`), the tool via `AVE_CARGO_BIN` | `audit`: cargo_bins FAIL; node boot fails loud |
 | Docker tooling | rebuild image, record new digest in entries + `pin.json` | digest mismatch on verify |
-| Anything above uncommitted | commit first | `audit`: uncommitted-changes warn |
+| Signed architecture attestations | run `ave-pin attest` on each native architecture and `register --attestation` for both | `audit`: pending missing architecture or invalid attestations |
 
 `ave-pin audit [--rebuild --toolchain <tc>]` recomputes all of the
 above and exits nonzero on any error. Run it before promoting
