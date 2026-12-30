@@ -934,7 +934,10 @@ fn sandbox_child(spec: &Spec) -> io::Result<()> {
         None,
     )
     .map_err(|e| io::Error::new(e.kind(), format!("bind new root: {e}")))?;
-    // Pivot into the minimal root and drop the host tree.
+    // Pivot into the minimal root. The old host tree stays mounted at /old
+    // until the fresh procfs is mounted: Linux 6.18+ mount_too_revealing
+    // rejects a new procfs mount once the namespace no longer contains a
+    // visible procfs (EPERM), while the old root is detached before exec.
     let pivoted = unsafe {
         libc::syscall(
             libc::SYS_pivot_root,
@@ -951,10 +954,6 @@ fn sandbox_child(spec: &Spec) -> io::Result<()> {
         let e = io::Error::last_os_error();
         return Err(io::Error::new(e.kind(), format!("chdir /: {e}")));
     }
-    if unsafe { libc::umount2(OLD.as_ptr(), libc::MNT_DETACH) } != 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(e.kind(), format!("detach old root: {e}")));
-    }
     const PROC: &CStr = c"/proc";
     const PROC_FS: &CStr = c"proc";
     do_mount(
@@ -965,6 +964,10 @@ fn sandbox_child(spec: &Spec) -> io::Result<()> {
         None,
     )
     .map_err(|e| io::Error::new(e.kind(), format!("mount proc: {e}")))?;
+    if unsafe { libc::umount2(OLD.as_ptr(), libc::MNT_DETACH) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("detach old root: {e}")));
+    }
     // Enter the build directory here, not only through the caller's
     // `current_dir`: that one runs before the pivot at the latest,
     // leaving the child with a detached working directory whose path
